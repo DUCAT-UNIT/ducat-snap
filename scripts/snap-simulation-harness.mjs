@@ -134,7 +134,7 @@ function harnessProtoLatest() {
  * submitted, so the production Snap still exercises its full verification
  * path inside SES.
  */
-export function serveWalletDataFixture(port = 0) {
+export function serveWalletDataFixture(port = 0, namedGovernance) {
   const walletUtxos = new Map();
   const prevouts = new Map();
 
@@ -154,6 +154,10 @@ export function serveWalletDataFixture(port = 0) {
       }
       if (url.pathname === '/api/proto/latest') {
         json(harnessProtoLatest());
+        return;
+      }
+      if (url.pathname === '/api/proto/named-governance' && namedGovernance) {
+        json(namedGovernance);
         return;
       }
       const btcAddressMatch = /^\/address\/([^/]+)\/utxo$/u.exec(url.pathname);
@@ -292,7 +296,7 @@ export async function openDucatSnapHarness(options = {}) {
   const network = options.network ?? process.env.DUCAT_NETWORK ?? DEFAULT_NETWORK;
   const secretRecoveryPhrase = options.secretRecoveryPhrase ?? process.env.DUCAT_HARNESS_SRP ?? DEFAULT_SRP;
   const { server, port } = await serveSnapDirectory(root, options.port ?? 0);
-  const walletData = network === 'regtest' ? await serveWalletDataFixture(options.walletDataPort ?? 0) : null;
+  const walletData = network === 'regtest' ? await serveWalletDataFixture(options.walletDataPort ?? 0, options.namedGovernance) : null;
   const snapId = `local:http://localhost:${port}`;
   let snap;
   try {
@@ -328,7 +332,7 @@ export async function openDucatSnapHarness(options = {}) {
 
   const invoke = async (method, params = {}, options = {}) => {
     if (options.approveDialog) {
-      const run = dialogLock.then(() => signWithDialog(method, params));
+      const run = dialogLock.then(() => signWithDialog(method, params, options.beforeApprove));
 
       dialogLock = run.then(
         () => undefined,
@@ -348,7 +352,7 @@ export async function openDucatSnapHarness(options = {}) {
     );
   };
 
-  const signWithDialog = async (method, params) => {
+  const signWithDialog = async (method, params, beforeApprove) => {
     const pending = snap.request({
       origin,
       method,
@@ -362,6 +366,7 @@ export async function openDucatSnapHarness(options = {}) {
         method,
         text: [...new Set(collectInterfaceText(confirmation.content))],
       });
+      await beforeApprove?.();
       await confirmation.ok();
     }
 

@@ -1,7 +1,13 @@
+import { benefitInput, isBenefitOperator, reservedBenefit, signBenefit } from './benefits';
+import { verifyRecoveryReview } from './recovery';
 /** @fileoverview Authorizes and dispatches bounded RPC requests while gating unprompted signing to development. */
 import type { Json } from '@metamask/snaps-sdk';
 
 import { DUCAT_DERIVATION_SCHEME, getRoleForAddress } from './accounts';
+import { readSigningState, signNamedGovernanceReveal } from './named-governance';
+import { getNamedRevocation, signNamedRevocation } from './named-revocation';
+import { getAdminPubkeys } from './admin-keys';
+import { homePin } from './home-release';
 import { artifactPolicy, assertDeploymentAvailable } from './artifact-policy';
 import { confirmBatch, confirmMessage, confirmPsbt } from './confirmations';
 import { snapDebug } from './debug';
@@ -25,6 +31,7 @@ type JsonRpcRequest = {
 };
 
 type SignPsbtParams = {
+  recovery?: unknown;
   network?: unknown;
   psbt?: unknown;
   signInputs?: unknown;
@@ -63,20 +70,26 @@ type SignBatchResponse = {
 };
 
 type CapabilitiesResponse = {
+  bridgeRelease?: string;
   derivationScheme: typeof DUCAT_DERIVATION_SCHEME;
   snap: string;
   version: string;
   networks: DeploymentId[];
   methods: string[];
   features: {
+    namedGovernanceReveal: boolean;
     batchSigning: boolean;
     bip322MessageSigning: boolean;
+    vaultBenefitV1: boolean;
     completeExternalRecipientVisibility: boolean;
     explicitNetworkSelection: boolean;
     mainnet: boolean;
     psbtSigning: boolean;
     snapHome: boolean;
     walletInventory: boolean;
+    vaultRecoveryReview: boolean;
+    reserveDistributionReview: boolean;
+    adminPublicationReview: boolean;
   };
 };
 
@@ -323,7 +336,7 @@ async function signMessage(origin: string, rawParams: unknown): Promise<SignMess
 // (`confirm: false`) is exclusively driven by the dev-only RPC method below, which is
 // dead-code-eliminated from production (see DEV_UNPROMPTED_ENABLED).
 async function signPsbt(origin: string, rawParams: unknown, confirm = true): Promise<SignPsbtResponse> {
-  const params = assertExactParams(rawParams, ['network', 'psbt', 'signInputs', 'context']) as SignPsbtParams;
+  const params = assertExactParams(rawParams, ['network', 'psbt', 'signInputs', 'context', 'recovery']) as SignPsbtParams;
   const network = normalizeDeploymentId(params.network);
 
   if (typeof params.psbt !== 'string') {
@@ -342,9 +355,14 @@ async function signPsbt(origin: string, rawParams: unknown, confirm = true): Pro
   }
   const verification = await createPsbtVerificationContext(network);
   await verification.verify(prepared.psbt, prepared.summary);
-  const decodedActionType = prepared.summary.vaultUpdates[0]?.actionType;
+  await verifyRecoveryReview(prepared.psbt, prepared.summary, keySet, params.recovery);
+  if (prepared.summary.recovery && !confirm) throw ducatError('INVALID_PARAMS', 'Recovery signing requires an explicit confirmation.');
+  if (prepared.summary.distribution && !confirm) throw ducatError('INVALID_PARAMS', 'Reserve distribution requires explicit approval.');
+  const decodedActionType = prepared.summary.distribution ? 'distribute-reserve'
+    : prepared.summary.recovery?.action ?? prepared.summary.vaultUpdates[0]?.actionType;
   const actionContext = decodedActionType ? { ...(context ?? {}), actionType: decodedActionType } : context;
-  const title = actionLabel(actionContext, 'Sign Ducat transaction');
+  const title = prepared.summary.distribution?.rotation ? 'Transfer full UNIT reserve'
+    : prepared.summary.distribution ? 'Distribute UNIT reserve' : actionLabel(actionContext, 'Sign Ducat transaction');
 
   await rememberDucatSession(origin);
   await notifyAction({ title, status: 'pending', detail: 'Transaction approval requested' });
@@ -353,6 +371,14 @@ async function signPsbt(origin: string, rawParams: unknown, confirm = true): Pro
     await confirmPsbt({ origin, summary: prepared.summary, context });
   }
 
+  if (prepared.summary.distribution?.authority) {
+    const reviewed = JSON.stringify(prepared.summary.distribution);
+    await verification.verify(prepared.psbt, prepared.summary);
+    if (JSON.stringify(prepared.summary.distribution) !== reviewed) {
+      throw ducatError('WALLET_DATA_MISMATCH', 'The reviewed UNIT distribution changed. Review the active credentials again.');
+    }
+  }
+  if (prepared.summary.vaultAuthority) await recheckVaultAuthority(network, [prepared.summary.vaultAuthority]);
   const psbt = signPreparedPsbt(prepared.psbt, keySet, signInputs);
   // The website may broadcast immediately and then invalidate its shared query.
   // Drop the pre-sign snapshot now so that next read observes the resulting
@@ -392,7 +418,7 @@ function parseBatchEntries(value: unknown): ParsedBatchEntry[] {
       throw ducatError('BATCH_ENTRY_INVALID', 'Every Ducat batch entry must be an object.', { entryIndex: index });
     }
 
-    const entry = rawEntry as { psbt?: unknown; signInputs?: unknown; context?: unknown };
+    const entry = assertExactParams(rawEntry, ['psbt', 'signInputs', 'context']) as { psbt?: unknown; signInputs?: unknown; context?: unknown };
 
     if (typeof entry.psbt !== 'string') {
       throw ducatError('BATCH_ENTRY_INVALID', 'Every Ducat batch entry requires a PSBT.', { entryIndex: index });
@@ -415,7 +441,9 @@ function assertSingleNetwork(summaries: { network: DeploymentId }[]): void {
 }
 
 function capabilities(): CapabilitiesResponse {
+  const selected = homePin();
   return {
+    ...(selected ? { bridgeRelease: selected.digest } : {}),
     derivationScheme: DUCAT_DERIVATION_SCHEME,
     snap: '@ducat-unit/wallet-snap',
     version: packageJson.version,
@@ -427,11 +455,19 @@ function capabilities(): CapabilitiesResponse {
       'ducat_getAccounts',
       'ducat_getWalletInventory',
       'ducat_signMessage',
+      'ducat_getAdminPubkeys',
+      'ducat_signNamedGovernanceReveal',
+      'ducat_signNamedRecoveryReveal',
+      'ducat_signNamedRevocation',
+      'ducat_getNamedRevocation',
+      'ducat_retryNamedRevocation',
       'ducat_signPsbt',
       'ducat_signBatch',
     ],
     features: {
+      namedGovernanceReveal: true,
       bip322MessageSigning: true,
+      vaultBenefitV1: true,
       completeExternalRecipientVisibility: true,
       explicitNetworkSelection: true,
       psbtSigning: true,
@@ -439,6 +475,9 @@ function capabilities(): CapabilitiesResponse {
       snapHome: true,
       mainnet: ARTIFACT_POLICY.allowed_deployments.includes('mainnet'),
       walletInventory: true,
+      vaultRecoveryReview: true,
+      reserveDistributionReview: true,
+      adminPublicationReview: true,
     },
   };
 }
@@ -448,6 +487,12 @@ const NETWORK_SCOPED_METHODS = new Set([
   'ducat_getWalletInventory',
   'ducat_switchNetwork',
   'ducat_signMessage',
+  'ducat_getAdminPubkeys',
+  'ducat_signNamedGovernanceReveal',
+  'ducat_signNamedRecoveryReveal',
+  'ducat_signNamedRevocation',
+  'ducat_getNamedRevocation',
+  'ducat_retryNamedRevocation',
   'ducat_signPsbt',
   'ducat_signBatch',
   ...(DEV_UNPROMPTED_ENABLED ? ['ducat_signPsbtUnprompted'] : []),
@@ -457,6 +502,12 @@ const SELECTED_DEPLOYMENT_METHODS = new Set([
   'ducat_getAccounts',
   'ducat_getWalletInventory',
   'ducat_signMessage',
+  'ducat_getAdminPubkeys',
+  'ducat_signNamedGovernanceReveal',
+  'ducat_signNamedRecoveryReveal',
+  'ducat_signNamedRevocation',
+  'ducat_getNamedRevocation',
+  'ducat_retryNamedRevocation',
   'ducat_signPsbt',
   'ducat_signBatch',
   ...(DEV_UNPROMPTED_ENABLED ? ['ducat_signPsbtUnprompted'] : []),
@@ -469,6 +520,12 @@ const REGISTERED_METHODS = new Set([
   'ducat_getAccounts',
   'ducat_getWalletInventory',
   'ducat_signMessage',
+  'ducat_getAdminPubkeys',
+  'ducat_signNamedGovernanceReveal',
+  'ducat_signNamedRecoveryReveal',
+  'ducat_signNamedRevocation',
+  'ducat_getNamedRevocation',
+  'ducat_retryNamedRevocation',
   'ducat_signPsbt',
   'ducat_signBatch',
   ...(DEV_UNPROMPTED_ENABLED ? ['ducat_signPsbtUnprompted'] : []),
@@ -496,6 +553,14 @@ async function assertRequestNetwork(method: string, paramsInput: unknown): Promi
 
   const params = paramsObject(paramsInput);
   await assertSelectedNetwork(params.network);
+}
+
+async function recheckVaultAuthority(network: DeploymentId, bindings: string[]) {
+  const { authority } = await readSigningState(network);
+  await assertSelectedNetwork(network);
+  if (bindings.some(binding => binding !== authority.binding)) {
+    throw ducatError('WALLET_DATA_MISMATCH', 'The vault rules or credentials changed. Refresh and review the transaction again.');
+  }
 }
 
 async function signBatch(origin: string, rawParams: unknown): Promise<SignBatchResponse> {
@@ -535,6 +600,9 @@ async function signBatch(origin: string, rawParams: unknown): Promise<SignBatchR
   // until every entry has passed.
   for (const item of prepared) {
     await verification.verify(item.psbt, item.summary);
+    await verifyRecoveryReview(item.psbt, item.summary, keySet);
+    if (item.summary.distribution) throw ducatError('BATCH_ENTRY_INVALID', 'Review each distribution with ducat_signPsbt.');
+    if (item.summary.recovery) throw ducatError('BATCH_ENTRY_INVALID', 'Review each recovery transaction with ducat_signPsbt.');
   }
   const decodedActionType = prepared.find((item) => item.summary.vaultUpdates.length > 0)?.summary.vaultUpdates[0]?.actionType;
   const actionContext = decodedActionType ? { ...(context ?? {}), actionType: decodedActionType } : context;
@@ -548,6 +616,8 @@ async function signBatch(origin: string, rawParams: unknown): Promise<SignBatchR
     entries: prepared.map((item) => ({ summary: item.summary, context: item.context })),
     context,
   });
+  const bindings = prepared.flatMap(({ summary }) => summary.vaultAuthority ? [summary.vaultAuthority] : []);
+  if (bindings.length) await recheckVaultAuthority(network, bindings);
   snapDebug('signBatch: confirmation approved; signing');
 
   const psbts = prepared.map((item) => signPreparedPsbt(item.psbt, keySet, item.signInputs));
@@ -607,6 +677,25 @@ export async function handleRpcRequest(origin: string, request: JsonRpcRequest):
   snapDebug('rpc <-', request.method, 'from', origin);
   assertAllowedOrigin(origin);
   assertRegisteredMethod(request.method);
+  const raw = request.params;
+  const requestFields = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
+  const benefit = Object.prototype.hasOwnProperty.call(requestFields, 'benefitReview');
+  if (isBenefitOperator(origin) && !['ducat_getCapabilities', 'ducat_getNetwork', 'ducat_getAccounts'].includes(request.method) && !benefit) {
+    throw ducatError('ORIGIN_NOT_AUTHORIZED', 'This origin is restricted to policy review.');
+  }
+  if (benefit) {
+    if (request.method !== 'ducat_signMessage') throw ducatError('INVALID_PARAMS', 'Use a single benefit message.');
+    // Parse the raw network before any legacy alias normalization.
+    try { benefitInput(raw); } catch { throw ducatError('INVALID_PARAMS', 'Invalid vault benefit fields.'); }
+    try { return await signBenefit(origin, raw); }
+    catch (error) {
+      if ((error as { code?: string })?.code === 'USER_REJECTED') throw error;
+      throw ducatError('INVALID_PARAMS', 'The vault benefit could not be verified. Check the selected account and deployment.');
+    }
+  }
+  if (request.method === 'ducat_signMessage' && typeof requestFields.message === 'string' && reservedBenefit(requestFields.message)) {
+    throw ducatError('INVALID_PARAMS', 'This message requires dedicated benefit review.');
+  }
   assertRequestDeploymentAvailable(request.method, request.params);
   assertUnpromptedSigningNetwork(request.method, request.params);
   await assertRequestNetwork(request.method, request.params);
@@ -640,6 +729,31 @@ export async function handleRpcRequest(origin: string, request: JsonRpcRequest):
 
     case 'ducat_signMessage':
       return withFailureNotification(actionTitleFromParams(request.params, 'Sign Ducat message'), async () => signMessage(origin, request.params));
+
+    case 'ducat_getAdminPubkeys': {
+      const params = assertExactParams(request.params, ['network']);
+      return getAdminPubkeys(normalizeDeploymentId(params.network));
+    }
+
+    case 'ducat_signNamedGovernanceReveal':
+    case 'ducat_signNamedRecoveryReveal': {
+      const params = assertExactParams(request.params, [
+        'network', 'media', 'bodyHex', 'bodySha256', 'authority', 'domain', 'publication', 'amendment', 'signer',
+        'role', 'fundingPubkey', 'commitTxid', 'expectedFeeSats', 'psbt',
+      ]);
+      return signNamedGovernanceReveal(origin, normalizeDeploymentId(params.network), params, request.method === 'ducat_signNamedRecoveryReveal');
+    }
+
+    case 'ducat_getNamedRevocation': {
+      const params = assertExactParams(request.params, ['network', 'reference']);
+      return getNamedRevocation(origin, normalizeDeploymentId(params.network), params.reference);
+    }
+
+    case 'ducat_retryNamedRevocation':
+    case 'ducat_signNamedRevocation': {
+      const params = assertExactParams(request.params, ['network', 'reference', 'domain', 'revHash', 'authority', 'fundingPubkey', 'templatePsbt', 'expectedFeeSats']);
+      return signNamedRevocation(origin, normalizeDeploymentId(params.network), params, request.method === 'ducat_retryNamedRevocation');
+    }
 
     case 'ducat_signPsbt':
       return withFailureNotification(actionTitleFromParams(request.params, 'Sign Ducat transaction'), async () => signPsbt(origin, request.params));

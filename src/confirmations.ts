@@ -739,6 +739,49 @@ export async function confirmMessage(params: {
   }
 }
 
+function distributionSection(summary: PsbtSummary): SnapElement[] {
+  const review = summary.distribution;
+  if (!review) return [];
+  return [uiSection([
+    uiHeading(review.rotation ? 'Transfer full UNIT reserve' : 'Distribute UNIT reserve'),
+    ...(review.rotation ? [
+      uiMuted('This transfers the entire selected reserve to the verified replacement. No reserve change remains. The original BTC is returned.'),
+      uiRow('Admin seat', String(review.rotation.id)),
+      uiRow('Retired generation ' + review.rotation.previous, review.rotation.from),
+      uiRow('Replacement generation ' + review.rotation.generation, review.rotation.to),
+    ] : []),
+    uiMuted('These allocations remain reserved. They do not activate UNIT.'),
+    uiRow('UNIT ID', review.assetId),
+    ...(review.authority ? [uiRow('Named authority', review.authority)] : []),
+    uiRow('Admin reserve input', review.source),
+    ...review.allocations.flatMap(({ address, units, output }) => [
+      uiRow('Allocation to output #' + output, units + ' UNIT'),
+      uiCopyable(address),
+    ]),
+    uiRow('Total distributed', review.distributed + ' UNIT'),
+    uiRow('Admin reserve change', review.reserveChange + ' UNIT'),
+    uiRow('BTC change', formatSatsOnly(review.btcChangeSats)),
+    uiRow('Miner fee', formatSatsOnly(summary.feeSats!)),
+  ])];
+}
+
+function recoverySection(summary: PsbtSummary): SnapElement[] {
+  const recovery = summary.recovery;
+  if (!recovery) return [];
+  return [uiSection([
+    uiHeading('Vault recovery review'),
+    uiMuted('Decoded transaction and custody fields. Accepted ledger debt, winner selection and return eligibility are external checks; the Snap does not attest them.'),
+    uiRow('Broken output', recovery.targetOutpoint),
+    uiRow('Protocol domain', recovery.domainHash),
+    uiRow('Protocol contract', recovery.contractId),
+    uiRow('Replacement owner', recovery.replacementOwner),
+    uiRow('Guardians', recovery.guardians.join(', ')),
+    uiRow('Encoded debt (base units)', String(recovery.encodedDebt)),
+    uiRow('Replacement collateral', formatBtcValue(recovery.collateralSats)),
+    ...(recovery.parentOutpoint ? [uiRow('Unadopted output selected by app', recovery.parentOutpoint)] : []),
+  ])];
+}
+
 /**
  * Requires approval of a verified PSBT summary including recipients, change, fees, and provenance.
  * @param params - Prepared transaction summary and request context.
@@ -752,14 +795,15 @@ export async function confirmPsbt(params: {
 }): Promise<void> {
   const { summary, context, origin } = params;
 
-  const displayContext = contextFromDecodedVault(summary, context);
+  const displayContext = contextFromDecodedVault(summary, summary.distribution ? undefined : context);
   const signedInputs = summary.signedInputIndexes.map((index) => `#${index}`).join(', ');
   // When the PSBT carries decodable Ducat vault data, contextFromDecodedVault stamps a
   // Snap-verified actionType and the headline is trustworthy. Otherwise the action name is
   // whatever the app claimed, so tag it "(app-provided)" rather than presenting an unverified
   // string as the authoritative action (SAY-02).
   const isVaultVerified = summary.vaultUpdates.length > 0;
-  const action = isVaultVerified ? actionLabel(displayContext, 'Ducat transaction') : unverifiedActionLabel(displayContext, 'Bitcoin transaction');
+  const action = summary.distribution?.rotation ? 'Transfer full UNIT reserve'
+    : summary.distribution ? 'Distribute UNIT reserve' : summary.recovery ? (summary.recovery.action === 'repair' ? 'Fund vault repair' : 'Return unadopted vault funding') : isVaultVerified ? actionLabel(displayContext, 'Ducat transaction') : unverifiedActionLabel(displayContext, 'Bitcoin transaction');
   const leavesWalletSats = maybeAddSats(summary.externalOutputSats, summary.feeSats);
   const visibleWarnings = summary.warnings.map((warning) => warning.trim()).filter(Boolean);
   const recipientOutputs = summary.outputs
@@ -826,7 +870,7 @@ export async function confirmPsbt(params: {
     ),
   );
 
-  const deposit = vaultReview([{ summary, context }]);
+  const deposit = summary.distribution ? undefined : vaultReview([{ summary, context }]);
   const content = deposit ? vaultConfirmation(origin, deposit) : uiBox([
     uiCard({
       description: `${originNameLabel(origin)} - ${networkLabel(summary.network)}`,
@@ -836,6 +880,8 @@ export async function confirmPsbt(params: {
       value: formatMaybeBtcValue(leavesWalletSats),
     }),
     uiBanner(statusTitle, statusSeverity, statusBody),
+    ...distributionSection(summary),
+    ...recoverySection(summary),
     ...vaultActionSection(displayContext),
     uiSection([
       uiHeading('Approval summary'),
@@ -1008,4 +1054,141 @@ export async function confirmBatch(params: {
   if (!confirmed) {
     throw ducatError('USER_REJECTED', 'You rejected Ducat batch signing.');
   }
+}
+
+/** This dialog accepts only facts derived by the Snap from the reviewed
+ * deployment and the exact message or original signed credential. */
+export async function confirmBenefit(review: {
+  title: string; warning: string; facts: [string, string][]; message: string;
+}) {
+  const content = uiBox([
+    uiHeading(review.title),
+    uiBanner('Effect of approval', 'warning', review.warning),
+    ...review.facts.map(([label, value]) => value.length > 36
+      ? uiSection([uiHeading(label), uiCopyable(value)]) : uiRow(label, value)),
+    uiCollapsibleSection('Exact message', [uiCopyable(review.message)], true),
+  ]);
+  assert_confirmation_content_fits(content);
+  const approved = await snap.request<boolean>({ method: 'snap_dialog', params: { type: 'confirmation', content } });
+  if (approved !== true) throw ducatError('USER_REJECTED', 'You rejected the vault benefit request.');
+}
+
+export async function confirmNamedGovernanceReveal(params: {
+  origin: string;
+  network: DeploymentId;
+  media: string;
+  bodySha256: string;
+  signer: string;
+  fundingPubkey: string;
+  commitTxid: string;
+  fee: number;
+  returned: number;
+  review: ReturnType<typeof import('@ducat-unit/core/lib').review_named_governance_publication |
+    typeof import('@ducat-unit/core/lib').review_named_recovery_publication>;
+}): Promise<void> {
+  const title = {
+    proposal: 'Sign governance proposal reveal',
+    ballot: 'Sign governance ballot reveal',
+    'voted-successor': 'Sign voted successor reveal',
+    'recovery-successor': 'Sign recovery successor reveal',
+  }[params.review.kind];
+  const approved = await snap.request<boolean>({
+    method: 'snap_dialog',
+    params: {
+      type: 'confirmation',
+      content: uiBox([
+        uiCard({ description: `${originNameLabel(params.origin)} - ${networkLabel(params.network)}`, image: DUCAT_MARK_SVG, title, value: formatSatsOnly(params.fee) }),
+        uiRow('Requesting app', originUrlLabel(params.origin)),
+        ...(params.review.kind === 'recovery-successor' ? [
+          uiText('This signature publishes a candidate. Each Validator operator chooses whether to select the confirmed recovery.'),
+          uiRow('Signing role', 'Recovery publisher'),
+        ] : [
+          uiRow('Installed contract', uiCopyable(params.review.publication)),
+          uiRow('Installed revision', params.review.revision),
+          uiRow('Last activated amendment', params.review.amendment === null ? 'None' : uiCopyable(params.review.amendment)),
+          uiRow('Signing role', `Admin seat ${params.review.seat} · credential ${params.review.generation}`),
+        ]),
+        uiRow('Reveal key', uiCopyable(params.signer)),
+        uiRow('Body format', params.media === 'application/cbor' ? 'CBOR' : 'JSON'),
+        uiRow('Body SHA-256', uiCopyable(params.bodySha256)),
+        ...params.review.rows.map(row => uiRow(row.label, /^[0-9a-f]{40,}$/u.test(row.value)
+          ? uiCopyable(row.value) : row.value)),
+        uiRow('Commit transaction ID', uiCopyable(params.commitTxid)),
+        uiRow('Funding return key', uiCopyable(params.fundingPubkey)),
+        uiRow('Returned to funding wallet', formatSatsOnly(params.returned)),
+        uiRow('Reveal fee', formatSatsOnly(params.fee)),
+      ]),
+    },
+  });
+  if (!approved) throw ducatError('USER_REJECTED', 'You rejected the named governance reveal.');
+}
+
+export async function promptNamedRevocationSecret(revHash: string): Promise<string> {
+  const value = await snap.request<string | null>({
+    method: 'snap_dialog',
+    params: { type: 'prompt', placeholder: '64 hexadecimal characters', content: uiBox([
+      uiHeading('Enter the credential revocation secret'),
+      uiText('The signed Bitcoin transaction contains this secret. Broadcasting it makes the secret public permanently.'),
+      uiRow('Reviewed revocation commitment', uiCopyable(revHash)),
+    ]) },
+  });
+  if (value === null) throw ducatError('USER_REJECTED', 'You canceled credential revocation.');
+  if (typeof value !== 'string' || !/^[0-9a-f]{64}(?![\s\S])/iu.test(value.trim())) {
+    throw ducatError('INVALID_PARAMS', 'Enter the exact 32-byte credential revocation secret.');
+  }
+  return value.trim();
+}
+
+export async function confirmNamedRevocation(params: {
+  origin: string;
+  network: DeploymentId;
+  domain: string;
+  revHash: string;
+  fundingPubkey: string;
+  review: ReturnType<typeof import('@ducat-unit/core/lib').review_named_governance_revocation>;
+  fee: number;
+  change: number;
+}): Promise<void> {
+  const approved = await snap.request<boolean>({
+    method: 'snap_dialog',
+    params: { type: 'confirmation', content: uiBox([
+      uiCard({ description: `${originNameLabel(params.origin)} - ${networkLabel(params.network)}`,
+        image: DUCAT_MARK_SVG, title: 'Sign standalone credential revocation', value: formatSatsOnly(params.fee) }),
+      uiText('Confirmation on Bitcoin suspends every installed credential that still matches this commitment.'),
+      uiText('Only this signer handles the secret. Signing is private. Broadcast makes it public permanently and requires separate consent.'),
+      uiRow('Requesting app', originUrlLabel(params.origin)),
+      uiRow('Deployment domain', uiCopyable(params.domain)),
+      uiRow('Installed contract', uiCopyable(params.review.publication)),
+      uiRow('Installed revision', params.review.revision),
+      uiRow('Revocation commitment', uiCopyable(params.revHash)),
+      ...params.review.affected.map(member => uiRow(`${member.role} ${member.id} · credential ${member.generation}`, uiCopyable(member.key))),
+      uiRow('BTC funding key', uiCopyable(params.fundingPubkey)),
+      uiRow('Returned to funding wallet', formatSatsOnly(params.change)),
+      uiRow('Bitcoin miner fee', formatSatsOnly(params.fee)),
+    ]) },
+  });
+  if (!approved) throw ducatError('USER_REJECTED', 'You rejected signing the credential revocation.');
+}
+
+export async function confirmNamedRelease(params: Parameters<typeof confirmNamedRevocation>[0] & {
+  reference: string; txid: string; retry: boolean; destination: string;
+}): Promise<void> {
+  const approved = await snap.request<boolean>({
+    method: 'snap_dialog',
+    params: { type: 'confirmation', content: uiBox([
+      uiHeading(params.retry ? 'Retry this exact revocation?' : 'Release this signed revocation?'),
+      uiText('Release sends the signed transaction directly to the Bitcoin broadcaster. Anyone receiving it can disclose the secret, even if the broadcast fails. Cancel to discard the private transaction.'),
+      uiRow('Requesting app', originUrlLabel(params.origin)),
+      uiRow('Network', networkLabel(params.network)),
+      uiRow('Broadcaster', params.destination),
+      uiRow('Deployment', uiCopyable(params.domain)),
+      uiRow('Reference', uiCopyable(params.reference)),
+      uiRow('Transaction', uiCopyable(params.txid)),
+      ...params.review.affected.map(member => uiRow(member.role + ' ' + member.id + ' · credential ' + member.generation, uiCopyable(member.key))),
+      uiRow('BTC funding key', uiCopyable(params.fundingPubkey)),
+      uiRow('Change to payer', formatSatsOnly(params.change)),
+      uiRow('Miner fee', formatSatsOnly(params.fee)),
+    ]) },
+  });
+  if (approved !== true) throw ducatError('USER_REJECTED', 'You canceled release. The private transaction was discarded.');
 }

@@ -33,7 +33,7 @@ const DEVELOPMENT_DEPLOYMENTS = Object.freeze([
   'mutinynet',
 ] as const satisfies readonly DeploymentId[]);
 
-const DEVELOPMENT_ORIGINS_COMMITMENT = '4661e06d6f039aedac5492a8976c7b8403eca1fc0a5534f3615a921e79ad0cad';
+const DEVELOPMENT_ORIGINS_COMMITMENT = '060685d267c5b8a3db3d82186506dd41169e75acad76c81e806442980715d6a3';
 
 function invalidPolicy(message: string, details?: Record<string, unknown>): never {
   throw ducatError('ARTIFACT_POLICY_INVALID', message, details);

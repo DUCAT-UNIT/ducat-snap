@@ -1,6 +1,7 @@
 /** @fileoverview Handles Home forms for network key overrides without redisplaying imported secret material. */
 import { UserInputEventType, type OnUserInputHandler } from '@metamask/snaps-sdk';
 
+import { ADMIN_SIGNING_ROLES, updateAdminSigningKey } from './admin-keys';
 import { updateHomeInterface } from './home';
 import { homeIconButton, homeSettingTitle, homeVerticalDivider } from './home-controls';
 import { homeCopyRow } from './home-copy';
@@ -15,6 +16,9 @@ import {
   uiButton,
   uiField,
   uiForm,
+  uiHeading,
+  uiCopyable,
+  uiRow,
   uiInput,
   uiText,
   type SnapElement,
@@ -57,6 +61,25 @@ export function renderKeyOverrideContent(params: {
   ]);
 }
 
+export function renderAdminSigningKeys(keys: Record<string, string>): SnapElement {
+  return uiBox([
+    uiHeading('Admin signing keys'),
+    uiText('Import governance signing keys independently of your BTC wallet.', { size: 'sm' }),
+    ...ADMIN_SIGNING_ROLES.flatMap((role) => [
+      ...(keys[role] ? [
+        uiRow(`${role} public key`, uiCopyable(keys[role])),
+        uiForm(`remove-admin:${role}`, [
+          uiButton(`Remove ${role} key`, { name: `remove-admin:${role}`, type: 'submit' }),
+        ]),
+      ] : []),
+      uiForm(`save-admin:${role}`, [
+        uiField('', uiInput('adminPrivateKey', 'password', `${role[0].toUpperCase()}${role.slice(1)} private key`)),
+        uiButton(`Save ${role} key`, { name: `save-admin:${role}`, type: 'submit' }),
+      ]),
+    ]),
+  ]);
+}
+
 function stringField(value: unknown): string {
   return typeof value === 'string' ? value : '';
 }
@@ -79,6 +102,14 @@ export const handleHomeUserInput: OnUserInputHandler = async ({ id, context, eve
   }
 
   try {
+    const role = ADMIN_SIGNING_ROLES.find((candidate) =>
+      event.name === `save-admin:${candidate}` || event.name === `remove-admin:${candidate}`);
+    if (role) {
+      await updateAdminSigningKey(network, role, event.value.adminPrivateKey, event.name.startsWith('remove-admin:'));
+      await updateHomeInterface(id, network, {}, 'settings');
+      return;
+    }
+
     if (event.name === 'import-private-key') {
       await importPrivateKeyFromSnapHome({
         network,
@@ -104,6 +135,12 @@ export const handleHomeUserInput: OnUserInputHandler = async ({ id, context, eve
       });
     }
   } catch (error) {
+    if (event.name.startsWith('save-admin:') || event.name.startsWith('remove-admin:')) {
+      await updateHomeInterface(id, network, {
+        keyOverride: { severity: 'danger', title: 'Admin key update failed', message: 'Use a valid private key for the selected network.' },
+      }, 'settings');
+      return;
+    }
     await updateKeyOverrideInterface(id, network, {
       severity: 'danger',
       title: 'Override update failed',

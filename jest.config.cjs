@@ -8,6 +8,7 @@ module.exports = {
   },
   testMatch: ['<rootDir>/src/**/__tests__/**/*.test.ts'],
   moduleNameMapper: {
+    '^@ducat-unit/core/const$': '<rootDir>/src/__tests__/__mocks__/core-const.cjs',
     '^@ducat-unit/core/lib$': '<rootDir>/src/__tests__/__mocks__/core-lib.cjs',
     '^@scure/btc-signer$': '<rootDir>/src/__tests__/__mocks__/btc-signer.cjs',
   },

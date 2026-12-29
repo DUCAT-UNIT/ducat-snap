@@ -15,13 +15,13 @@ test('reads the first permitted account without prompting and refreshes it on ea
   expect(request.mock.calls).toEqual([[{ method: 'eth_accounts' }], [{ method: 'eth_accounts' }]]);
 });
 
-test('reuses existing account permission even when opening Home', async () => {
+test('reuses existing account permission even when explicitly connecting ETH', async () => {
   request.mockResolvedValue([address]);
   expect(await homeEthereumAddress(true)).toBe(address);
   expect(request.mock.calls).toEqual([[{ method: 'eth_accounts' }]]);
 });
 
-test('requests missing account access only when opening Home', async () => {
+test('requests missing account access only when explicitly connecting ETH', async () => {
   request.mockResolvedValueOnce([]).mockResolvedValueOnce([address]);
   expect(await homeEthereumAddress(true)).toBe(address);
   expect(request.mock.calls).toEqual([[{ method: 'eth_accounts' }], [{ method: 'eth_requestAccounts' }]]);

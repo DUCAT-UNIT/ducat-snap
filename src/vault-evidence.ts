@@ -1,8 +1,8 @@
-/** Display-only protocol recognition; never changes the inputs authorized for signing. */
+/** Vault display and strict UNIT runestone decoding for transaction review. */
 import { crypto, opcodes, script } from 'bitcoinjs-lib';
 import { tapleafHash, tweakKey } from 'bitcoinjs-lib/src/payments/bip341';
 import { Buffer } from 'buffer';
-import { get_vault_terms } from '@ducat-unit/core/lib';
+import { get_vault_rules, get_vault_terms } from '@ducat-unit/core/lib';
 import type { DucatVaultReturnData, PsbtOutputSummary, VaultDisplayProtocol, WalletAccountRecord } from './types';
 
 const NUMS_KEY = Buffer.from('50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0', 'hex');
@@ -16,7 +16,9 @@ export function vaultDisplayProtocol(proto: unknown, assetId: string): VaultDisp
     };
     const guardians = profile.proto_members.filter(({ group }) => group === 21)
       .map(({ idx, pubkey }) => ({ index: idx, pubkey }));
-    const minimumSats = get_vault_terms(profile.proto_terms).vault_value_min;
+    const minimumSats = Object.prototype.hasOwnProperty.call(profile, 'named_economics')
+      ? Number(get_vault_rules(proto as Parameters<typeof get_vault_rules>[0]).vault_value_min)
+      : get_vault_terms(profile.proto_terms).vault_value_min;
     const unitDivisibility = profile.proto_assets.find((asset) => asset.id === assetId)?.div;
     if (guardians.length > 256 || guardians.some(({ index, pubkey }) => !Number.isInteger(index)
       || index < 0 || index > 255 || !/^[a-f0-9]{64}$/iu.test(pubkey))
@@ -79,7 +81,8 @@ export function bindVaultOutput(
 }
 
 /** Only the simple transfer-only Runestone shape emitted by the SDK is recognized. */
-export function unitTransferEdicts(outputs: PsbtOutputSummary[], assetId: string, divisibility: number) {
+/** Keep ordinary edicts and explicit reserve change distinct. Never discard a pointer. */
+export function unitEdicts(outputs: PsbtOutputSummary[], assetId: string, reserve: boolean) {
   const stones = outputs.map((output) => script.decompile(Buffer.from(output.scriptHex, 'hex')))
     .filter((chunks) => chunks?.[0] === opcodes.OP_RETURN && chunks[1] === opcodes.OP_13);
   if (stones.length !== 1) return undefined;
@@ -92,19 +95,30 @@ export function unitTransferEdicts(outputs: PsbtOutputSummary[], assetId: string
     value |= BigInt(byte & 127) << shift;
     if (value >= (1n << 128n) || shift > 126n) return undefined;
     if (byte & 128) shift += 7n;
-    else { values.push(value); value = 0n; shift = 0n; }
+    else {
+      if (shift && byte === 0) return undefined;
+      values.push(value); value = 0n; shift = 0n;
+    }
   }
-  if (shift || values[0] !== 0n || (values.length - 1) % 4) return undefined;
-  const transfers: { outputIndex: number; amountUnit: number; assetId: string }[] = [];
+  if (reserve && (values[0] !== 22n || values[1] !== 0n)) return undefined;
+  const body = reserve ? 2 : 0;
+  if (shift || values[body] !== 0n || (values.length - body - 1) % 4) return undefined;
+  const transfers: { outputIndex: number; amount: bigint; assetId: string }[] = [];
   let block = 0n, tx = 0n;
-  for (let i = 1; i < values.length; i += 4) {
+  for (let i = body + 1; i < values.length; i += 4) {
     const [blockDelta, txDelta, amount, output] = values.slice(i, i + 4);
     block += blockDelta; tx = blockDelta === 0n ? tx + txDelta : txDelta;
     if (block === 0n || tx > 0xffffffffn || output >= BigInt(outputs.length)
       || amount > BigInt(Number.MAX_SAFE_INTEGER)) return undefined;
     const id = `${block}:${tx}`;
     if (id !== assetId) return undefined;
-    transfers.push({ outputIndex: Number(output), amountUnit: Number(amount) / 10 ** divisibility, assetId: id });
+    transfers.push({ outputIndex: Number(output), amount, assetId: id });
   }
   return transfers;
+}
+
+export function unitTransferEdicts(outputs: PsbtOutputSummary[], assetId: string, divisibility: number) {
+  return unitEdicts(outputs, assetId, false)?.map(({ outputIndex, amount, assetId }) => ({
+    outputIndex, amountUnit: Number(amount) / 10 ** divisibility, assetId,
+  }));
 }

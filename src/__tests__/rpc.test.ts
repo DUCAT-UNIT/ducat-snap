@@ -13,6 +13,8 @@ import { renderHomePage, updateHomeInterface } from '../home';
 import { truncateMiddle } from '../display';
 import { networkProfile } from '../network-profiles';
 import { bitcoinNetwork, DUCAT_GUARDIAN_PUBKEYS } from '../networks';
+import { createPsbtVerificationContext } from '../psbt-verification';
+import * as governance from '../named-governance';
 import { ALLOWED_ORIGINS, handleRpcRequest } from '../rpc';
 import { getWalletInventory, invalidateWalletInventory } from '../wallet-inventory';
 import { uiBox, uiCopyable } from '../ui';
@@ -36,7 +38,7 @@ jest.mock('../wallet-inventory', () => ({
 
 const ORIGIN = 'https://app.ducatprotocol.com';
 const DEV_ORIGIN = 'http://localhost:3000';
-const DEV_ORIGINS = 'http://localhost:3000,http://localhost:8075,http://frontend:3000,http://ducat-admin:8075,https://dev.app.ducatprotocol.com';
+const DEV_ORIGINS = 'http://localhost:3000,http://frontend:3000,https://dev.app.ducatprotocol.com';
 const UNSPENDABLE_TAPROOT_KEY = Buffer.from('50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0', 'hex');
 
 const REGISTERED_NETWORK_METHODS = [
@@ -44,6 +46,10 @@ const REGISTERED_NETWORK_METHODS = [
   'ducat_getWalletInventory',
   'ducat_switchNetwork',
   'ducat_signMessage',
+  'ducat_signNamedRevocation',
+  'ducat_getNamedRevocation',
+  'ducat_retryNamedRevocation',
+  'ducat_signNamedRecoveryReveal',
   'ducat_signPsbt',
   'ducat_signBatch',
 ] as const;
@@ -637,14 +643,14 @@ describe('RPC router', () => {
     try {
       jest.isolateModules(() => {
         process.env.DUCAT_SNAP_ARTIFACT_POLICY = 'development';
-        process.env.DUCAT_SNAP_DEV_ORIGINS = 'http://localhost:3000, http://localhost:8075, http://frontend:3000, http://ducat-admin:8075, https://dev.app.ducatprotocol.com';
+        process.env.DUCAT_SNAP_DEV_ORIGINS = 'http://localhost:3000, http://frontend:3000, https://dev.app.ducatprotocol.com';
         developmentRpc = require('../rpc') as typeof import('../rpc');
         const { ALLOWED_ORIGINS: dev } = developmentRpc;
         const { networkProfiles: developmentProfiles } = require('../network-profiles') as typeof import('../network-profiles');
         expect(dev.has('http://localhost:3000')).toBe(true);
-        expect(dev.has('http://localhost:8075')).toBe(true);
+        expect(dev.has('http://localhost:8075')).toBe(false);
         expect(dev.has('http://frontend:3000')).toBe(true);
-        expect(dev.has('http://ducat-admin:8075')).toBe(true);
+        expect(dev.has('http://ducat-admin:8075')).toBe(false);
         expect(dev.has('https://dev.app.ducatprotocol.com')).toBe(true);
         expect(dev.has('https://app.ducatprotocol.com')).toBe(false);
         expect(dev.has('https://evil.example')).toBe(false);
@@ -692,18 +698,29 @@ describe('RPC router', () => {
         'ducat_getAccounts',
         'ducat_getWalletInventory',
         'ducat_signMessage',
+        'ducat_getAdminPubkeys',
+        'ducat_signNamedGovernanceReveal',
+        'ducat_signNamedRecoveryReveal',
+        'ducat_signNamedRevocation',
+        'ducat_getNamedRevocation',
+        'ducat_retryNamedRevocation',
         'ducat_signPsbt',
         'ducat_signBatch',
       ],
       features: {
+        namedGovernanceReveal: true,
         batchSigning: true,
         bip322MessageSigning: true,
+        vaultBenefitV1: true,
         completeExternalRecipientVisibility: true,
         explicitNetworkSelection: true,
         mainnet: true,
         psbtSigning: true,
         snapHome: true,
         walletInventory: true,
+        vaultRecoveryReview: true,
+        reserveDistributionReview: true,
+      adminPublicationReview: true,
       },
     });
     expect((result as { methods: string[] }).methods).not.toContain('ducat_signReserveIssue');
@@ -1588,6 +1605,29 @@ describe('RPC router', () => {
     expect(request).not.toHaveBeenCalledWith(expect.objectContaining({ method: 'snap_dialog' }));
   });
 
+  it.each(['ducat_signPsbt', 'ducat_signBatch'])('discards %s approval when authority changes during review', async method => {
+    const request = setSnapMock(true);
+    const { keySet, psbt } = makePsbt(100_000, 4);
+    const entry = { psbt, signInputs: { [keySet.record.sats.address]: [0] } };
+    (createPsbtVerificationContext as jest.Mock).mockResolvedValueOnce({
+      verify: async (_psbt: unknown, summary: PsbtSummary) => { summary.vaultAuthority = 'ab'.repeat(32); },
+    });
+    const read = jest.spyOn(governance, 'readSigningState').mockResolvedValueOnce({
+      authority: { binding: 'cd'.repeat(32) },
+    } as Awaited<ReturnType<typeof governance.readSigningState>>);
+    (invalidateWalletInventory as jest.Mock).mockClear();
+    try {
+      const params = { network: 'mutinynet', ...(method === 'ducat_signBatch' ? { entries: [entry] } : entry) };
+      await expect(handleRpcRequest(ORIGIN, { method, params })).rejects.toMatchObject({ code: 'WALLET_DATA_MISMATCH' });
+      const dialog = request.mock.calls.findIndex(([arg]) => arg.method === 'snap_dialog');
+      expect(dialog).toBeGreaterThanOrEqual(0);
+      expect(read.mock.invocationCallOrder[0]).toBeGreaterThan(request.mock.invocationCallOrder[dialog]);
+      expect(invalidateWalletInventory).not.toHaveBeenCalled();
+    } finally {
+      read.mockRestore();
+    }
+  });
+
   it('batch signing preserves PSBT order', async () => {
     (invalidateWalletInventory as jest.Mock).mockClear();
     setSnapMock();
@@ -2014,5 +2054,13 @@ describe('RPC router', () => {
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+});
+
+describe('Retired configuration authority', () => {
+  it.each(['ducat_signAmendment', 'ducat_signAmendmentPsbt'])('refuses %s before accessing a signing key', async (method) => {
+    const origin = [...ALLOWED_ORIGINS][0];
+    await expect(handleRpcRequest(origin, { method, params: { network: 'regtest' } }))
+      .rejects.toThrow(/unsupported|unknown|method|available/i);
   });
 });

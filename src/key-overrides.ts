@@ -102,7 +102,7 @@ function decodeWif(value: string, network: BitcoinNetwork): Buffer {
   return body.subarray(1, 33);
 }
 
-function privateKeyFromInput(value: unknown, network: DeploymentId): Buffer {
+export function privateKeyFromInput(value: unknown, network: DeploymentId): Buffer {
   if (typeof value !== 'string' || !value.trim()) {
     throw ducatError('INVALID_PARAMS', 'Imported private key must be WIF or 32-byte hex.');
   }
@@ -115,13 +115,13 @@ function privateKeyFromInput(value: unknown, network: DeploymentId): Buffer {
   return decodeWif(input, bitcoinNetworkForDeployment(network));
 }
 
-function assertPrivateKey(privateKey: Buffer): void {
+export function assertPrivateKey(privateKey: Buffer): void {
   if (privateKey.length !== 32 || !ecc.isPrivate(privateKey)) {
     throw ducatError('INVALID_PARAMS', 'Imported private key is not a valid secp256k1 private key.');
   }
 }
 
-function importedNode(privateKey: Buffer): DucatKeyNode {
+export function importedNode(privateKey: Buffer): DucatKeyNode {
   return DucatKeyNode.fromPrivateKey(privateKey, ZERO_CHAIN_CODE);
 }
 

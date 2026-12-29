@@ -1,5 +1,5 @@
 jest.mock('../home-prices', () => ({ ...jest.requireActual('../home-prices'), homeBitcoinPrice: jest.fn(async () => null), homeEthereumPrice: jest.fn(async () => null) }));
-jest.mock('../home-evm', () => ({ homeEvmBalances: jest.fn(async () => ({ ethWei: null, wunit: null, usdc: null, wunitConfigured: true })) }));
+jest.mock('../home-evm', () => ({ ...jest.requireActual('../home-evm'), homeEvmBalances: jest.fn(async () => ({ ethWei: null, wunit: null, usdc: null, wunitConfigured: true, usdcConfigured: true })) }));
 import { UserInputEventType } from '@metamask/snaps-sdk';
 import { Buffer } from 'buffer';
 
@@ -16,7 +16,7 @@ import { homeEvmBalances } from '../home-evm';
 import { homeBitcoinPrice, homeEthereumPrice } from '../home-prices';
 import { getWalletInventory } from '../wallet-inventory';
 import { getHomeState, handleHomeNavigationInput, updateHomeInterface } from '../home';
-import { onHomePage } from '../index';
+import { onHomePage, onUserInput } from '../index';
 import { handleHomeNetworkInput, renderNetworkSelector } from '../home-network';
 import type { DucatSnapState } from '../types';
 
@@ -251,21 +251,31 @@ describe('Native Home and Settings navigation', () => {
     expect(contexts.get('home').screen).toBe('home');
   });
 
-  it('requests missing permission on Home entry and then displays the approved account', async () => {
-    const { interfaces } = setSnapStateMock({ recentActions: [], selectedNetwork: 'mutinynet' });
-    ethereumRequest.mockResolvedValueOnce([]);
+  const click = (name: string, context: Record<string, string>) => onUserInput({
+    id: 'home', context, event: { type: UserInputEventType.ButtonClickEvent, name },
+  });
+
+  it('opens without permission and requests it only when Connect ETH is clicked on the current Home', async () => {
+    const { interfaces, contexts } = setSnapStateMock({ recentActions: [], selectedNetwork: 'mutinynet' });
+    ethereumRequest.mockResolvedValueOnce([]).mockResolvedValueOnce([]);
     await onHomePage();
+    expect(rendered(interfaces.get('home'))).toContain('home-connect-eth');
+    await click('home-connect-eth', { screen: 'settings', network: 'mutinynet' });
+    await click('home-connect-eth', { screen: 'home', network: 'mainnet' });
+    expect(ethereumRequest.mock.calls).toEqual([[{ method: 'eth_accounts' }]]);
+    await click('home-connect-eth', contexts.get('home'));
     expect(ethereumRequest.mock.calls.filter(([args]) => args.method === 'eth_requestAccounts')).toHaveLength(1);
     expect(rendered(interfaces.get('home'))).toContain('0x1234…7890');
     expect(rendered(interfaces.get('home'))).not.toContain('home-connect-eth');
   });
 
   it('keeps Home usable after declining ETH access and never re-prompts during navigation', async () => {
-    const { interfaces } = setSnapStateMock({ recentActions: [], selectedNetwork: 'mutinynet' });
-    ethereumRequest.mockResolvedValue([]).mockResolvedValueOnce([]).mockRejectedValueOnce({ code: 4001 });
+    const { interfaces, contexts } = setSnapStateMock({ recentActions: [], selectedNetwork: 'mutinynet' });
+    ethereumRequest.mockResolvedValue([]).mockResolvedValueOnce([]).mockResolvedValueOnce([]).mockRejectedValueOnce({ code: 4001 });
     await onHomePage();
+    await click('home-connect-eth', contexts.get('home'));
     const json = rendered(interfaces.get('home'));
-    expect(json).not.toContain('home-connect-eth');
+    expect(json).toContain('home-connect-eth');
     expect(json).not.toContain('home-toggle-copy-eth');
     expect(json).toContain('home-toggle-copy-btc');
     expect(json).toContain('home-toggle-copy-unit');
@@ -275,13 +285,66 @@ describe('Native Home and Settings navigation', () => {
     expect(ethereumRequest.mock.calls.filter(([args]) => args.method === 'eth_requestAccounts')).toHaveLength(1);
   });
 
+  it('keeps Settings and the empty override editor usable when ETH and inventory never reply', async () => {
+    jest.useFakeTimers();
+    try {
+      const { interfaces, contexts, request } = setSnapStateMock({ recentActions: [], selectedNetwork: 'mutinynet' });
+      let finish!: (accounts: string[]) => void;
+      ethereumRequest.mockReturnValueOnce(new Promise<string[]>(resolve => { finish = resolve; }));
+      jest.mocked(getWalletInventory).mockClear().mockReturnValueOnce(new Promise(() => {}));
+      const opening = onHomePage();
+      await jest.advanceTimersByTimeAsync(2_000);
+      expect(await opening).toEqual({ id: 'home' });
+      const home = rendered(interfaces.get('home'));
+      expect(home).toContain('home-settings');
+      expect(home).toContain('home-toggle-copy-btc');
+      expect(home).toContain('Unavailable');
+      await click('home-settings', contexts.get('home'));
+      await click('manage-key', contexts.get('home'));
+      const editor = interfaces.get('home');
+      expect(rendered(editor)).toContain('"name":"privateKey"');
+      expect(contexts.get('home').network).toBe('mutinynet');
+      finish([ethAddress]);
+      await jest.advanceTimersByTimeAsync(10_000);
+      expect(interfaces.get('home')).toBe(editor);
+      expect(ethereumRequest.mock.calls).toEqual([[{ method: 'eth_accounts' }]]);
+      expect(getWalletInventory).toHaveBeenCalledTimes(1);
+      expect(request.mock.calls.some(([args]) => args.method === 'snap_dialog' || args.method === 'snap_setState')).toBe(false);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('keeps completed reads when prices and EVM balances stall', async () => {
+    jest.useFakeTimers();
+    try {
+      const { interfaces } = setSnapStateMock({ recentActions: [], selectedNetwork: 'mutinynet' });
+      jest.mocked(homeBitcoinPrice).mockReturnValueOnce(new Promise(() => {}));
+      jest.mocked(homeEvmBalances).mockReturnValueOnce(new Promise(() => {}));
+      jest.mocked(getWalletInventory).mockResolvedValueOnce({ balances: {
+        btcSats: '100000000', unitActive: '125', unitReserved: '0', unitMixedActive: '0', unitMixedReserved: '0',
+      } } as Awaited<ReturnType<typeof getWalletInventory>>);
+      const opening = onHomePage();
+      await jest.advanceTimersByTimeAsync(2_000);
+      await opening;
+      const home = rendered(interfaces.get('home'));
+      expect(home).toContain('1 BTC');
+      expect(home).toContain('1.25 UNIT');
+      expect(home).toContain('home-toggle-copy-eth');
+      expect(home).not.toContain('0 ETH');
+      expect(home).not.toContain('Available on Testnet');
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it('explains wUNIT availability on Mainnet without claiming a zero balance', async () => {
     const { interfaces } = setSnapStateMock({ recentActions: [], selectedNetwork: 'mainnet' });
-    jest.mocked(homeEvmBalances).mockResolvedValueOnce({ ethWei: null, wunit: null, usdc: null, wunitConfigured: false });
+    jest.mocked(homeEvmBalances).mockResolvedValueOnce({ ethWei: null, wunit: null, usdc: null, wunitConfigured: false, usdcConfigured: true });
     await updateHomeInterface('home', 'mainnet');
     const json = rendered(interfaces.get('home'));
-    expect(json).toContain('Available on Testnet');
-    expect(json).not.toContain('Not configured');
+    expect(json).not.toContain('Available on Testnet');
+    expect(json).toContain('Not configured');
     expect(json).not.toContain('0 wUNIT');
   });
 
@@ -292,7 +355,7 @@ describe('Native Home and Settings navigation', () => {
     jest.mocked(getWalletInventory).mockResolvedValueOnce({ balances: {
       btcSats: '1000000', unitActive: '1927', unitReserved: '0', unitMixedActive: '0', unitMixedReserved: '0',
     } } as any);
-    jest.mocked(homeEvmBalances).mockResolvedValueOnce({ ethWei: '200000000000000000', wunit: '5050000', usdc: '3154583', wunitConfigured: true });
+    jest.mocked(homeEvmBalances).mockResolvedValueOnce({ ethWei: '200000000000000000', wunit: '505', usdc: '3154583', wunitConfigured: true, usdcConfigured: true });
     await updateHomeInterface('home', 'mutinynet');
     const ui = interfaces.get('home');
     expect(nodes(ui, 'Image').map(node => node.props.alt).filter(Boolean)).toEqual(['Bitcoin', 'UNIT', 'ETH', 'wUNIT', 'USDC']);
@@ -339,6 +402,8 @@ describe('Native Home and Settings navigation', () => {
 
   it('converts base units exactly, including values beyond Number precision', () => {
     expect(homeAmount('1065757', 8, 'BTC')).toBe('0.01065757 BTC');
+    expect(homeAmount('100', 2, 'wUNIT', 2, 2)).toBe('1.00 wUNIT');
+    expect(homeAmount('1000000', 6, 'USDC', 6, 2)).toBe('1.00 USDC');
     expect(homeAmount('1927', 2, 'UNIT')).toBe('19.27 UNIT');
     expect(homeAmount('900719925474099312345', 2, 'UNIT')).toBe('9,007,199,254,740,993,123.45 UNIT');
     expect(homeAmount('0', 2, 'UNIT')).toBe('0 UNIT');

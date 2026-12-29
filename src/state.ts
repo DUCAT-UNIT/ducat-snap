@@ -6,6 +6,7 @@ import type {
   DucatAccount,
   DeploymentId,
   DucatSnapState,
+  AdminSigningKeys,
   NetworkEndpointOverride,
   NetworkEndpointOverrides,
   PrivateKeyOverrideRecord,
@@ -137,6 +138,18 @@ function withKeyOverrides(state: DucatSnapState, keyOverrides: PrivateKeyOverrid
   };
 }
 
+function sanitizedAdminSigningKeys(value: unknown): AdminSigningKeys | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const result: AdminSigningKeys = {};
+  for (const [network, keys] of Object.entries(value)) {
+    if (!isStoredDeployment(network) || !keys || typeof keys !== 'object' || Array.isArray(keys)) continue;
+    const allowed = Object.entries(keys).filter(([role, key]) =>
+      ['operational', 'recovery', 'replacement'].includes(role) && isHex(key, 32));
+    if (allowed.length) result[network] = Object.fromEntries(allowed);
+  }
+  return Object.keys(result).length ? result : undefined;
+}
+
 function sanitizedNetworkEndpointOverrides(value: unknown): NetworkEndpointOverrides | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     return undefined;
@@ -249,7 +262,20 @@ export async function getState(): Promise<DucatSnapState> {
     selectedNetwork,
     lastOrigin: typeof storedState.lastOrigin === 'string' ? storedState.lastOrigin : undefined,
   }, keyOverrides);
-  const sanitizedState = networkEndpointOverrides ? { ...state, networkEndpointOverrides } : state;
+  const foundationKeys = sanitizedAdminSigningKeys(storedState.foundationKeys);
+  const releases = storedState.revocationReleases;
+  const valid = (v: unknown) => typeof v === 'string' && /^[0-9a-f]{64}(?![\s\S])/u.test(v);
+  if (releases !== undefined && (!releases || typeof releases !== 'object' || Array.isArray(releases) ||
+      Object.entries(releases).some(([id, entry]) => !valid(id) || !entry || Object.keys(entry).length !== 3 ||
+        !valid(entry.txid) || !valid(entry.wtxid) || !valid(entry.intent)))) {
+    throw new Error('Invalid revocation release records. Reconcile before signing.');
+  }
+  const sanitizedState = {
+    ...(releases && { revocationReleases: releases }),
+    ...state,
+    ...(networkEndpointOverrides && { networkEndpointOverrides }),
+    ...(foundationKeys && { foundationKeys }),
+  };
   const needsMigration = storedState.selectedNetwork !== selectedNetwork;
 
   if (needsMigration) {
