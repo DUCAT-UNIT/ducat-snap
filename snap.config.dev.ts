@@ -1,4 +1,5 @@
 import type { SnapConfig } from '@metamask/snaps-cli';
+import { bridgeRelease } from './scripts/bridge-release';
 import { resolve } from 'path';
 
 const devRoot = resolve(__dirname, '.snap/dev');
@@ -18,6 +19,7 @@ const config: SnapConfig = {
   },
   polyfills: true,
   environment: {
+    DUCAT_SNAP_BRIDGE_PIN: bridgeRelease(true),
     DUCAT_SNAP_ARTIFACT_POLICY: 'development',
     DUCAT_SNAP_DEV_UNPROMPTED: 'false',
     DUCAT_SNAP_DEBUG: 'false',

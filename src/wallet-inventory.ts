@@ -1,6 +1,7 @@
 /** @fileoverview Fetches, validates, caches, and invalidates complete wallet-owned BTC/UNIT snapshots. */
 import { get_vault_terms } from '@ducat-unit/core/lib';
 
+import { readVaultAuthority } from './vault-governance';
 import { vaultDisplayProtocol } from './vault-evidence';
 import { ducatError, isDucatSnapError } from './errors';
 import { getActiveAccountKeySet, type SelectedAccountKeySet } from './key-overrides';
@@ -17,6 +18,8 @@ import type {
 const CACHE_TTL_MS = 30_000;
 const FETCH_TIMEOUT_MS = 12_000;
 const MAX_INVENTORY_ROWS = 10_000;
+const ADDRESS_PAGE_SIZE = 100;
+const MAX_ADDRESS_PAGES = 100;
 const TXID_PATTERN = /^[0-9a-f]{64}$/iu;
 const HEX_PATTERN = /^(?:[0-9a-f]{2})+$/iu;
 const DECIMAL_PATTERN = /^(0|[1-9][0-9]*)$/u;
@@ -99,10 +102,10 @@ function canonicalAssetId(proto: unknown): string {
   }
 }
 
-async function fetchJson(fetchImpl: typeof fetch, url: string): Promise<unknown> {
+async function fetchJson(fetchImpl: typeof fetch, url: string, signal = AbortSignal.timeout(FETCH_TIMEOUT_MS)): Promise<unknown> {
   let response: Response;
   try {
-    response = await fetchImpl(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+    response = await fetchImpl(url, { signal });
   } catch {
     throw ducatError('WALLET_DATA_UNAVAILABLE', 'Wallet data is temporarily unavailable.');
   }
@@ -114,6 +117,31 @@ async function fetchJson(fetchImpl: typeof fetch, url: string): Promise<unknown>
   } catch {
     mismatch('A wallet data service returned malformed data.');
   }
+}
+
+/** Address pages can be short or empty before the last page. Only the cursor signals continuation. */
+async function fetchUnitRows(fetchImpl: typeof fetch, url: string): Promise<unknown[]> {
+  const signal = AbortSignal.timeout(FETCH_TIMEOUT_MS);
+  const query = new URLSearchParams({ page_size: String(ADDRESS_PAGE_SIZE) });
+  const seen = new Set<string>();
+  const rows: unknown[] = [];
+  for (let page = 0; page < MAX_ADDRESS_PAGES; page += 1) {
+    const body = await fetchJson(fetchImpl, `${url}?${query}`, signal);
+    const batch = responseRows(body, 'UNIT');
+    if (rows.length + batch.length > MAX_INVENTORY_ROWS) mismatch('The UNIT wallet inventory exceeded its row limit.');
+    rows.push(...batch);
+    // Legacy single-response validators return an array or a data-only envelope.
+    if (page === 0 && (Array.isArray(body) || (isRecord(body) && !('has_more' in body) && !('next_cursor' in body)))) return rows;
+    if (!isRecord(body)) mismatch('The UNIT wallet inventory page was malformed.');
+    const cursor = body.next_cursor;
+    if (body.has_more === false && cursor == null) return rows;
+    if (body.has_more !== true || typeof cursor !== 'string' || !cursor.trim() || seen.has(cursor)) {
+      mismatch('The UNIT wallet inventory cursor was missing, invalid or repeated.');
+    }
+    seen.add(cursor);
+    query.set('cursor', cursor);
+  }
+  mismatch('The UNIT wallet inventory exceeded its page limit.');
 }
 
 function parseBtcRows(value: unknown, expectedScript: string): WalletBtcUtxo[] {
@@ -142,9 +170,9 @@ function parseBtcRows(value: unknown, expectedScript: string): WalletBtcUtxo[] {
   });
 }
 
-function parseUnitRows(value: unknown, assetId: string, expectedScript: string): WalletUnitUtxo[] {
+function parseUnitRows(rows: unknown[], assetId: string, expectedScript: string): WalletUnitUtxo[] {
   const seen = new Set<string>();
-  return responseRows(value, 'UNIT').flatMap((row, index) => {
+  return rows.flatMap((row, index) => {
     if (!isRecord(row)) mismatch('The UNIT wallet inventory response was malformed.', { row: index });
     if (row.asset_id !== assetId) return [];
     const coinId = typeof row.coin_id === 'string' ? row.coin_id.toLowerCase() : '';
@@ -289,9 +317,16 @@ export class WalletInventoryService {
     const [proto, btcResponse, unitResponse] = await Promise.all([
       fetchJson(this.#fetch, `${profile.validator_base_url}/api/proto/latest`),
       fetchJson(this.#fetch, `${profile.esplora_base_url}/address/${account.record.sats.address}/utxo`),
-      fetchJson(this.#fetch, `${profile.validator_base_url}/api/address/${account.record.runes.address}`),
+      fetchUnitRows(this.#fetch, `${profile.validator_base_url}/api/address/${account.record.runes.address}`),
     ]);
-    const assetId = canonicalAssetId(proto);
+    const named = isRecord(proto) && Object.prototype.hasOwnProperty.call(proto, 'named_economics')
+      ? await readVaultAuthority(profile, this.#fetch) : undefined;
+    const assetId = named?.current.named_economics?.unit_asset_id ?? canonicalAssetId(proto);
+    const display = vaultDisplayProtocol(named?.current ?? proto, assetId);
+    if (named) {
+      if (!display) mismatch('Cannot verify the current vault terms.');
+      display.authority = named.review;
+    }
     const btcUtxos = parseBtcRows(btcResponse, account.satsOutputScript.toString('hex'));
     const unitUtxos = parseUnitRows(unitResponse, assetId, account.runesOutputScript.toString('hex'));
     const balances = totals(unitUtxos);
@@ -303,7 +338,7 @@ export class WalletInventoryService {
       observedAt,
       expiresAt: observedAt + CACHE_TTL_MS,
       assetId,
-      vaultProtocol: vaultDisplayProtocol(proto, assetId),
+      vaultProtocol: display,
       account: account.record,
       balances,
       btcUtxos,

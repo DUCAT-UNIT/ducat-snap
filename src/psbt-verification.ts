@@ -2,7 +2,9 @@
 import { Transaction, type Psbt } from 'bitcoinjs-lib';
 import { Buffer } from 'buffer';
 
+import { checkVaultAuthority } from './vault-governance';
 import { bindVaultOutput, unitTransferEdicts } from './vault-evidence';
+import { verifyDistribution } from './distribution';
 import { isKnownGuardianPubkey } from './networks';
 import { ducatError } from './errors';
 import { getEffectiveNetworkProfile, type DeploymentProfile } from './network-profiles';
@@ -162,6 +164,9 @@ export class PsbtVerificationContext {
 
   async verify(psbt: Psbt, summary: PsbtSummary): Promise<void> {
     delete summary.vaultBefore;
+    delete summary.vaultAuthority;
+    const priorGuardians: number[][] = [];
+    delete summary.distribution;
     const btc = new Map(this.#inventory.btcUtxos.map((row) => [`${row.txid}:${row.vout}`, row]));
     const unit = new Map(this.#inventory.unitUtxos.map((row) => [`${row.txid}:${row.vout}`, row]));
     const unitEvidence: PsbtSummary['unitInputs'] = [];
@@ -202,6 +207,7 @@ export class PsbtVerificationContext {
           if (previousOutput?.value === expectedValue && Buffer.from(previousOutput.script).toString('hex') === expectedScript) {
             try {
               const state = previousVaultState(transaction, input.index, this.#profile.id, this.#inventory.account, this.#inventory.vaultProtocol);
+              if (state?.collateralSats === expectedValue && state.guardianIndexes) priorGuardians.push(state.guardianIndexes);
               if (state?.collateralSats === expectedValue) priorVaults.push({
                 inputIndex: index,
                 collateralSats: expectedValue,
@@ -230,6 +236,10 @@ export class PsbtVerificationContext {
     }));
 
     const protocol = this.#inventory.vaultProtocol;
+    if (protocol?.authority && summary.vaultUpdates?.length) {
+      checkVaultAuthority(protocol.authority, summary.vaultUpdates, priorGuardians);
+      summary.vaultAuthority = protocol.authority.binding;
+    }
     if (protocol && psbt.txOutputs) {
       for (const data of summary.vaultUpdates ?? []) {
         bindVaultOutput(data, psbt.txOutputs, this.#inventory.account, protocol);
@@ -247,6 +257,7 @@ export class PsbtVerificationContext {
       summary.selfOutputSats = summary.outputs.filter((output) => output.isMine).reduce((sum, output) => sum + output.valueSats, 0);
     }
     summary.unitInputs = unitEvidence.sort((left, right) => left.outpoint.localeCompare(right.outpoint));
+    await verifyDistribution(psbt, summary, this.#inventory, this.#profile, this.#fetch);
     if (priorVaults.length === 1 && summary.vaultUpdates?.length === 1) {
       summary.vaultBefore = priorVaults[0];
     }

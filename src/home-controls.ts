@@ -20,7 +20,7 @@ export function homeVerticalDivider(height = 44): SnapElement {
 }
 
 /** Format integer base units without losing precision through Number. */
-export function homeAmount(value: string | null, decimals: number, symbol: string, maxFractionDigits = decimals): string {
+export function homeAmount(value: string | null, decimals: number, symbol: string, maxFractionDigits = decimals, minimum = 0): string {
   if (value === null || !/^\d+$/u.test(value)) return 'Unavailable';
   const digits = BigInt(value).toString().padStart(decimals + 1, '0');
   const whole = digits.slice(0, -decimals).replace(/\B(?=(\d{3})+(?!\d))/gu, ',');
@@ -28,5 +28,6 @@ export function homeAmount(value: string | null, decimals: number, symbol: strin
   if (BigInt(value) > 0n && BigInt(digits.slice(0, -decimals)) === 0n && !fractional) {
     return `<0.${'0'.repeat(maxFractionDigits - 1)}1 ${symbol}`;
   }
-  return `${whole}${fractional ? `.${fractional}` : ''} ${symbol}`;
+  const shown = fractional.padEnd(minimum, '0');
+  return `${whole}${shown ? `.${shown}` : ''} ${symbol}`;
 }

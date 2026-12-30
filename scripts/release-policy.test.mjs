@@ -65,8 +65,8 @@ test('rejects development origins', () => {
 
 test('development build parser accepts only an exact non-empty origin set', () => {
   assert.deepEqual(
-    parseDevelopmentOrigins(' http://localhost:3000 , http://localhost:8075 '),
-    ['http://localhost:3000', 'http://localhost:8075'],
+    parseDevelopmentOrigins(' http://localhost:3000 , http://frontend:3000 '),
+    ['http://localhost:3000', 'http://frontend:3000'],
   );
   for (const value of [
     '',

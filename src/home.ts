@@ -7,8 +7,9 @@ import { homeAssetUsd, homeBitcoinPrice, homeBtcUsd, homeEthereumPrice, homeUnit
 import { homeAmount, homeIconButton, homeVerticalDivider } from './home-controls';
 import { homeCopyKind, homeCopyRow, type HomeCopyKind } from './home-copy';
 import { homeEthereumAddress } from './home-ethereum';
-import { homeEvmBalances, type HomeEvmBalances } from './home-evm';
-import { renderKeyOverrideContent, type KeyOverrideStatus } from './home-key-override';
+import { emptyHomeEvmBalances, homeEvmBalances, type HomeEvmBalances } from './home-evm';
+import { getAdminPubkeys } from './admin-keys';
+import { renderAdminSigningKeys, renderKeyOverrideContent, type KeyOverrideStatus } from './home-key-override';
 import bitcoinIcon from './home-assets/bitcoin.svg';
 import unitIcon from './home-assets/unit.svg';
 import ethereumIcon from './home-assets/ethereum.svg';
@@ -45,6 +46,32 @@ type HomeViewOptions = {
   expandedCopy?: HomeCopyKind | null;
   preserveDrafts?: boolean;
 };
+
+// A single display deadline keeps Settings reachable even if a provider or endpoint never replies.
+// Late results must not redraw Home over an open editor. Signing and RPC reads remain independent.
+const HOME_DISPLAY_TIMEOUT_MS = 2_000;
+
+async function readHomeDisplay(network: DeploymentId) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<null>(resolve => {
+    timer = setTimeout(() => resolve(null), HOME_DISPLAY_TIMEOUT_MS);
+  });
+  const optional = <T>(read: Promise<T>) => Promise.race([read.catch(() => null), deadline]);
+  try {
+    const inventoryRead = optional(getWalletInventory(network));
+    const bitcoinPriceRead = optional(homeBitcoinPrice());
+    const eth = await optional(homeEthereumAddress());
+    const [inventory, bitcoinUsdCents, ethereumUsdCents, evm] = await Promise.all([
+      inventoryRead,
+      bitcoinPriceRead,
+      eth ? optional(homeEthereumPrice()) : null,
+      eth ? optional(homeEvmBalances(network, eth)) : null,
+    ]);
+    return { eth, inventory, bitcoinUsdCents, ethereumUsdCents, evm };
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 /**
  * Assembles the Snap home model from sanitized local state and effective network endpoints.
@@ -83,31 +110,26 @@ export async function getHomeState(networkInput: unknown, includeBalances = true
     : await assertSelectedNetwork(networkInput);
   const keySet = await getActiveAccountKeySet(network);
   const vaultAccount = 'vault' in keySet.record ? keySet.record.vault : null;
-  const eth = includeBalances ? await homeEthereumAddress() : null;
-  const [inventory, bitcoinUsdCents, ethereumUsdCents, evm] = await Promise.all([
-    includeBalances ? getWalletInventory(network).catch(() => null) : null,
-    includeBalances ? homeBitcoinPrice() : null,
-    includeBalances && eth ? homeEthereumPrice() : null,
-    homeEvmBalances(network, eth),
-  ]);
+  const display = includeBalances ? await readHomeDisplay(network) : null;
+  const inventory = display?.inventory;
 
   return {
     network,
-    bitcoinUsdCents,
-    ethereumUsdCents,
+    bitcoinUsdCents: display?.bitcoinUsdCents ?? null,
+    ethereumUsdCents: display?.ethereumUsdCents ?? null,
     appUrl: ducatAppUrl(state.lastOrigin),
     accounts: {
       sats: keySet.record.sats.address,
       runes: keySet.record.runes.address,
       vault: vaultAccount?.address ?? null,
-      eth,
+      eth: display?.eth ?? null,
     },
     publicKeys: {
       sats: keySet.record.sats,
       runes: keySet.record.runes,
     },
     balances: {
-      ...evm,
+      ...(display?.evm ?? emptyHomeEvmBalances(network)),
       btcSats: inventory?.balances.btcSats ?? null,
       unitActive: inventory?.balances.unitActive ?? null,
       unitReserved: inventory?.balances.unitReserved ?? null,
@@ -201,6 +223,7 @@ async function renderHomeInterface(
             editing: statuses.editingKey ?? screen === 'key',
             expandedCopy: statuses.expandedCopy === 'key',
           }),
+          renderAdminSigningKeys(await getAdminPubkeys(homeState.network)),
           renderNetworkEndpointContent({
             network: homeState.network, profile, defaultProfile,
             editingEndpoint: statuses.editingEndpoint ?? null,
@@ -235,9 +258,9 @@ async function renderHomeInterface(
     // UNIT's $1 reference is an estimate, including reserved and mixed outputs.
     const unitUsd = homeUnitTotal([homeState.balances.unitActive, homeState.balances.unitReserved, homeState.balances.unitMixedActive, homeState.balances.unitMixedReserved]);
     const ethUsd = homeAssetUsd(homeState.balances.ethWei, 18, homeState.ethereumUsdCents);
-    const wunitUsd = homeAssetUsd(homeState.balances.wunit, 6, 100n);
+    const wunitUsd = homeAssetUsd(homeState.balances.wunit, 2, 100n);
     const usdcUsd = homeAssetUsd(homeState.balances.usdc, 6, 100n);
-    const holdings = [btcUsd, unitUsd, ethUsd, usdcUsd, ...(homeState.balances.wunitConfigured ? [wunitUsd] : [])];
+    const holdings = [btcUsd, unitUsd, ethUsd, ...(homeState.balances.usdcConfigured ? [usdcUsd] : []), ...(homeState.balances.wunitConfigured ? [wunitUsd] : [])];
     const totalUsd = holdings.some(value => value === null) ? null : holdings.reduce<bigint>((sum, value) => sum + value!, 0n);
     const walletAddresses = [
       { label: 'BTC', kind: 'btc' as const, address: homeState.accounts.sats },
@@ -257,15 +280,15 @@ async function renderHomeInterface(
             ...(index ? [homeVerticalDivider()] : []),
             wallet.address
               ? homeCopyRow(uiText(wallet.label), wallet.address, wallet.kind)
-              : uiBox([uiText('ETH'), uiText('—', { color: 'alternative' })]),
+              : uiButton('Connect ETH', { name: 'home-connect-eth', type: 'button' }),
           ]), { direction: 'horizontal', alignment: 'space-between', crossAlignment: 'center' }),
         uiDivider(),
         uiBox([uiText('Estimated total', { color: 'alternative' }), uiHeading(homeUsd(totalUsd), 'md')], { direction: 'horizontal', alignment: 'space-between', crossAlignment: 'center' }),
         assetRow('Bitcoin', homeUsd(btcUsd), homeAmount(homeState.balances.btcSats, 8, 'BTC'), bitcoinIcon),
         assetRow('UNIT', homeUsd(homeState.balances.unitActive === null ? null : BigInt(homeState.balances.unitActive)), homeAmount(homeState.balances.unitActive, 2, 'UNIT'), unitIcon),
         assetRow('ETH', homeUsd(ethUsd), homeAmount(homeState.balances.ethWei, 18, 'ETH', 6), ethereumIcon),
-        assetRow('wUNIT', homeUsd(wunitUsd), homeState.balances.wunitConfigured ? homeAmount(homeState.balances.wunit, 6, 'wUNIT') : 'Available on Testnet', wrappedUnitIcon),
-        assetRow('USDC', homeUsd(usdcUsd), homeAmount(homeState.balances.usdc, 6, 'USDC'), usdcIcon),
+        assetRow('wUNIT', homeUsd(wunitUsd), homeState.balances.wunitConfigured ? homeAmount(homeState.balances.wunit, 2, 'wUNIT', 2, 2) : 'Not configured', wrappedUnitIcon),
+        assetRow('USDC', homeUsd(usdcUsd), homeState.balances.usdcConfigured ? homeAmount(homeState.balances.usdc, 6, 'USDC', 6, 2) : 'Not configured', usdcIcon),
         ...(homeState.balances.unitReserved !== null && homeState.balances.unitReserved !== '0'
           ? [assetRow('Reserved', homeAmount(homeState.balances.unitReserved, 2, 'UNIT'))] : []),
         ...(homeState.balances.unitMixedActive !== null && homeState.balances.unitMixedReserved !== null &&
@@ -292,7 +315,7 @@ async function renderHomeInterface(
 }
 
 export function isHomeNavigationEvent(name: string): boolean {
-  return homeCopyKind(name) !== null || name === 'home-settings' || name === 'home-close-settings' || name === 'manage-key' || name === 'cancel-edit-key' || name === 'manage-validator' || name === 'manage-esplora' || name === 'home-back';
+  return homeCopyKind(name) !== null || name === 'home-connect-eth' || name === 'home-settings' || name === 'home-close-settings' || name === 'manage-key' || name === 'cancel-edit-key' || name === 'manage-validator' || name === 'manage-esplora' || name === 'home-back';
 }
 
 export const handleHomeNavigationInput: OnUserInputHandler = async ({ id, event, context }) => {
@@ -301,6 +324,11 @@ export const handleHomeNavigationInput: OnUserInputHandler = async ({ id, event,
   }
 
   const { network } = await getSelectedNetwork();
+  if (event.name === 'home-connect-eth') {
+    if (context?.screen !== 'home' || context.network !== network) return;
+    await homeEthereumAddress(true);
+    return updateHomeInterface(id, network);
+  }
   const copyKind = homeCopyKind(event.name);
   if (copyKind) {
     const screen = context?.screen === 'settings' || context?.screen === 'key' ? 'settings' : 'overview';

@@ -214,6 +214,36 @@ describe('Snap Home key override input handling', () => {
     expect(JSON.stringify(interfaces.get('interface-1'))).not.toContain('Label');
   });
 
+  it('saves independent Admin roles and exposes only public keys', async () => {
+    const override = keyOverride(9);
+    const { interfaces, state } = setSnapStateMock({ recentActions: [], keyOverrides: [override], selectedNetwork: 'mutinynet' });
+    const recovery = '0a'.repeat(32);
+    const replacement = '0b'.repeat(32);
+
+    for (const [role, secret] of [['recovery', recovery], ['replacement', replacement]]) {
+      await handleHomeUserInput({
+        id: 'interface-1',
+        context: { screen: 'settings', network: 'mutinynet' },
+        event: { type: UserInputEventType.FormSubmitEvent, name: `save-admin:${role}`, value: { adminPrivateKey: secret } },
+      });
+    }
+
+    expect(state().keyOverrides).toEqual([override]);
+    expect(state().foundationKeys?.mutinynet).toEqual({ recovery, replacement });
+    const rendered = JSON.stringify(interfaces.get('interface-1'));
+    expect(rendered).toContain('recovery public key');
+    expect(rendered).toContain('replacement public key');
+    expect(rendered).not.toContain(recovery);
+    expect(rendered).not.toContain(replacement);
+
+    await handleHomeUserInput({
+      id: 'interface-1',
+      context: { screen: 'settings', network: 'mutinynet' },
+      event: { type: UserInputEventType.FormSubmitEvent, name: 'remove-admin:recovery', value: {} },
+    });
+    expect(state().foundationKeys?.mutinynet).toEqual({ replacement });
+  });
+
   it('removes the imported override from Snap Home and restores derived account state', async () => {
     const override = keyOverride(9);
     const { state } = setSnapStateMock({ recentActions: [], keyOverrides: [override], selectedNetwork: 'mutinynet' });

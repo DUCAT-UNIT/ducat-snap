@@ -1,4 +1,4 @@
-/** Read MetaMask's most recently selected permitted account. Home entry may request missing access. */
+/** Read MetaMask's permitted account. Only an explicit Connect ETH click may request access. */
 export async function homeEthereumAddress(requestIfMissing = false): Promise<string | null> {
   try {
     if (typeof ethereum === 'undefined') return null;

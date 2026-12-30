@@ -64,6 +64,7 @@ export type WalletInventoryResponse = {
 };
 
 export type VaultDisplayProtocol = {
+  authority?: { binding: string; mode: 'a' | 'd' | 'f'; minimum: string; eligible: number[] };
   guardians: { index: number; pubkey: string }[];
   minimumSats: number;
   unitDivisibility: number;
@@ -183,6 +184,18 @@ export type PsbtInputSummary = {
 };
 
 export type PsbtSummary = {
+  distribution?: {
+    authority?: string;
+    rotation?: { id: number; from: string; to: string; previous: number; generation: number };
+    assetId: string;
+    source: string;
+    allocations: { address: string; units: string; output: number }[];
+    distributed: string;
+    reserveChange: string;
+    btcChangeSats: number;
+  };
+  recovery?: { action: 'repair' | 'return'; targetOutpoint: string; domainHash: string; contractId: string;
+    replacementOwner: string; guardians: string[]; encodedDebt: number; collateralSats: number; parentOutpoint?: string };
   network: DeploymentId;
   inputCount: number;
   signedInputIndexes: number[];
@@ -199,6 +212,7 @@ export type PsbtSummary = {
   outputValueSats: number;
   externalOutputSats: number;
   selfOutputSats: number;
+  vaultAuthority?: string;
   vaultUpdates: DucatVaultReturnData[];
   /** Prior state attached by prevout verification, never accepted from app context. */
   vaultBefore?: {
@@ -229,10 +243,16 @@ export type RecentAction = {
   details?: Record<string, string | number | boolean | null>;
 };
 
+export type AdminSigningRole = 'operational' | 'recovery' | 'replacement';
+export type AdminSigningKeys = Partial<Record<DeploymentId, Partial<Record<AdminSigningRole, string>>>>;
+
 export type DucatSnapState = {
+  revocationReleases?: Record<string, { intent: string; txid: string; wtxid: string }>;
   recentActions: RecentAction[];
   selectedNetwork: DeploymentId;
   lastOrigin?: string;
   keyOverrides?: PrivateKeyOverrideRecord[];
+  /** Stable storage field for imported Admin keys, including keys stored by older Snaps. */
+  foundationKeys?: AdminSigningKeys;
   networkEndpointOverrides?: NetworkEndpointOverrides;
 };

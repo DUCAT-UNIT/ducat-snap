@@ -2,6 +2,7 @@ node_modules/
 dist/
 coverage/
 *.tgz
+!/vendor/ducat-unit-core-0.25.0-beta.4-integration.f37c2b63.tgz
 .DS_Store
 .env
 .npmrc
