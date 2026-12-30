@@ -13,7 +13,7 @@ import { confirmBatch, confirmMessage, confirmPsbt } from './confirmations';
 import { snapDebug } from './debug';
 import { actionLabel } from './display';
 import { ducatError } from './errors';
-import { getActiveAccountKeySet } from './key-overrides';
+import { getActiveAccountKeySet, type SelectedAccountKeySet } from './key-overrides';
 import { signBip322SimpleMessage } from './message';
 import { assertSelectedNetwork, getSelectedNetwork, requestNetworkSwitch } from './network-selection';
 import { bitcoinNetworkForDeployment, normalizeDeploymentId } from './networks';
@@ -270,6 +270,36 @@ function assertExactParams(rawParams: unknown, allowed: readonly string[]): Reco
   return params;
 }
 
+function sameAccountKeySet(before: SelectedAccountKeySet, after: SelectedAccountKeySet): boolean {
+  return (
+    before.id === after.id &&
+    before.source === after.source &&
+    before.network === after.network &&
+    before.record.sats.pubkey === after.record.sats.pubkey &&
+    before.record.sats.address === after.record.sats.address &&
+    before.record.runes.pubkey === after.record.runes.pubkey &&
+    before.record.runes.address === after.record.runes.address &&
+    before.record.vault.pubkey === after.record.vault.pubkey &&
+    before.record.vault.address === after.record.vault.address
+  );
+}
+
+async function recheckActiveSigningState(
+  network: DeploymentId,
+  expectedKeySet: SelectedAccountKeySet,
+): Promise<SelectedAccountKeySet> {
+  await assertSelectedNetwork(network);
+  const currentKeySet = await getActiveAccountKeySet(network);
+  await assertSelectedNetwork(network);
+  if (!sameAccountKeySet(expectedKeySet, currentKeySet)) {
+    throw ducatError(
+      'WALLET_DATA_MISMATCH',
+      'The active Ducat Snap account changed while waiting for approval. Review and try again.',
+    );
+  }
+  return currentKeySet;
+}
+
 async function signMessage(origin: string, rawParams: unknown): Promise<SignMessageResponse> {
   const params = assertExactParams(rawParams, ['network', 'address', 'message', 'context']) as SignMessageParams;
 
@@ -302,8 +332,13 @@ async function signMessage(origin: string, rawParams: unknown): Promise<SignMess
   await notifyAction({ title, status: 'pending', detail: 'Message signature approval requested' });
   await confirmMessage({ origin, network, address, role, message, context });
 
+  const currentKeySet = await recheckActiveSigningState(network, keySet);
+  if (getRoleForAddress(currentKeySet, address) !== role) {
+    throw ducatError('UNMANAGED_ADDRESS', 'This address is no longer managed by the active Ducat Snap account.', { address });
+  }
+
   const { signature, messageHash } = signBip322SimpleMessage({
-    keySet,
+    keySet: currentKeySet,
     role,
     message,
   });
@@ -371,6 +406,12 @@ async function signPsbt(origin: string, rawParams: unknown, confirm = true): Pro
     await confirmPsbt({ origin, summary: prepared.summary, context });
   }
 
+  let signingKeySet = await recheckActiveSigningState(network, keySet);
+  const hasPostConfirmAsyncRecheck = Boolean(
+    prepared.summary.distribution?.authority ||
+    prepared.summary.recovery ||
+    prepared.summary.vaultAuthority,
+  );
   if (prepared.summary.distribution?.authority) {
     const reviewed = JSON.stringify(prepared.summary.distribution);
     await verification.verify(prepared.psbt, prepared.summary);
@@ -378,8 +419,18 @@ async function signPsbt(origin: string, rawParams: unknown, confirm = true): Pro
       throw ducatError('WALLET_DATA_MISMATCH', 'The reviewed UNIT distribution changed. Review the active credentials again.');
     }
   }
+  if (prepared.summary.recovery) {
+    const reviewed = JSON.stringify(prepared.summary.recovery);
+    await verifyRecoveryReview(prepared.psbt, prepared.summary, signingKeySet, params.recovery);
+    if (JSON.stringify(prepared.summary.recovery) !== reviewed) {
+      throw ducatError('PSBT_RECOVERY_MISMATCH', 'The reviewed recovery evidence changed while waiting for approval. Review and try again.');
+    }
+  }
   if (prepared.summary.vaultAuthority) await recheckVaultAuthority(network, [prepared.summary.vaultAuthority]);
-  const psbt = signPreparedPsbt(prepared.psbt, keySet, signInputs);
+  if (hasPostConfirmAsyncRecheck) {
+    signingKeySet = await recheckActiveSigningState(network, keySet);
+  }
+  const psbt = signPreparedPsbt(prepared.psbt, signingKeySet, signInputs);
   // The website may broadcast immediately and then invalidate its shared query.
   // Drop the pre-sign snapshot now so that next read observes the resulting
   // wallet state instead of reusing inputs this signature is expected to spend.
@@ -616,11 +667,19 @@ async function signBatch(origin: string, rawParams: unknown): Promise<SignBatchR
     entries: prepared.map((item) => ({ summary: item.summary, context: item.context })),
     context,
   });
+  let signingKeySet = await recheckActiveSigningState(network, keySet);
+  for (const item of prepared) {
+    await verifyRecoveryReview(item.psbt, item.summary, signingKeySet);
+    if (item.summary.recovery) throw ducatError('BATCH_ENTRY_INVALID', 'Review each recovery transaction with ducat_signPsbt.');
+  }
   const bindings = prepared.flatMap(({ summary }) => summary.vaultAuthority ? [summary.vaultAuthority] : []);
-  if (bindings.length) await recheckVaultAuthority(network, bindings);
+  if (bindings.length) {
+    await recheckVaultAuthority(network, bindings);
+    signingKeySet = await recheckActiveSigningState(network, keySet);
+  }
   snapDebug('signBatch: confirmation approved; signing');
 
-  const psbts = prepared.map((item) => signPreparedPsbt(item.psbt, keySet, item.signInputs));
+  const psbts = prepared.map((item) => signPreparedPsbt(item.psbt, signingKeySet, item.signInputs));
   invalidateWalletInventory(network);
   snapDebug('signBatch: signed', { count: psbts.length });
 

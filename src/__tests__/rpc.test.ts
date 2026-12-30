@@ -15,11 +15,13 @@ import { networkProfile } from '../network-profiles';
 import { bitcoinNetwork, DUCAT_GUARDIAN_PUBKEYS } from '../networks';
 import { createPsbtVerificationContext } from '../psbt-verification';
 import * as governance from '../named-governance';
+import * as recovery from '../recovery';
 import { ALLOWED_ORIGINS, handleRpcRequest } from '../rpc';
 import { getWalletInventory, invalidateWalletInventory } from '../wallet-inventory';
 import { uiBox, uiCopyable } from '../ui';
 import type { PrivateKeyOverrideRecord, PsbtOutputSummary, PsbtSummary } from '../types';
 import { deriveAccountSetFromBaseNodes } from './helpers/accounts';
+import recoveryProto from './fixtures/recovery-proto.json';
 import packageJson from '../../package.json';
 import manifest from '../../snap.manifest.json';
 
@@ -2052,6 +2054,241 @@ describe('RPC router', () => {
       expect(rendered).not.toContain('-1,000');
       expect(rendered).not.toContain('$-');
     } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});
+
+describe('Post-confirmation TOCTOU rechecks', () => {
+  const coreLib = require('./__mocks__/core-lib.cjs');
+  const RECOVERY_GUARD = '466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27';
+
+  function setMutableSnapMock(
+    initialState: Record<string, unknown>,
+    onDialog: (state: Record<string, unknown>) => void,
+  ) {
+    let managedState: Record<string, unknown> = {
+      recentActions: [],
+      selectedNetwork: 'mutinynet',
+      ...initialState,
+    };
+    const request = jest.fn(async ({ method, params }: SnapRequestArgs) => {
+      if (method === 'snap_getBip32Entropy') {
+        const baseNode = params?.path?.[1] === "84'" ? testNode(1) : testNode(2);
+        const node = baseNode
+          .deriveHardened(Number.parseInt(params?.path?.[3] ?? '', 10))
+          .derive(Number.parseInt(params?.path?.[4] ?? '', 10))
+          .derive(Number.parseInt(params?.path?.[5] ?? '', 10));
+
+        return {
+          privateKey: node.privateKey.toString('hex'),
+          chainCode: node.chainCode.toString('hex'),
+        };
+      }
+
+      if (method === 'snap_dialog') {
+        onDialog(managedState);
+        return true;
+      }
+
+      if (method === 'snap_manageState' && params?.operation === 'get') {
+        return managedState;
+      }
+
+      if (method === 'snap_setState' && params?.key) {
+        managedState = { ...managedState, [params.key]: params.value };
+        return null;
+      }
+
+      if (method === 'snap_notify') {
+        return undefined;
+      }
+
+      throw new Error(`Unexpected Snap method ${method}`);
+    });
+
+    (globalThis as unknown as { snap: { request: typeof request } }).snap = { request };
+    return { request, getState: () => managedState };
+  }
+
+  function makeMutinynetRecoveryRepairPsbt() {
+    const keySet = testKeySet();
+    const mutinyProto = { ...recoveryProto, chain_network: 'mutiny' };
+    const owner = keySet.vaultInternalPubkey.toString('hex');
+    const returned = {
+      guard_members: [RECOVERY_GUARD],
+      price_commits: [],
+      price_stamp: null,
+      unit_price: null,
+      thold_price: null,
+      unit_balance: 0,
+    };
+    const vaultScript = Buffer.from(coreLib.create_vault_output_script({ ...returned, client_pubkey: owner }), 'hex');
+    const message = {
+      target_coin_id: `${'aa'.repeat(32)}:0`,
+      domain_hash: mutinyProto.domain_hash,
+      client_pubkey: owner,
+      output_index: 0,
+      vault_return_script: coreLib.encode_vault_return_script(mutinyProto, returned).hex,
+    };
+    const psbt = new Psbt({ network: bitcoinNetwork('signet') });
+    psbt.addInput({
+      hash: 'dd'.repeat(32),
+      index: 0,
+      witnessUtxo: { value: 30_000, script: keySet.satsOutputScript },
+    });
+    psbt.addOutput({ value: 20_000, script: vaultScript });
+    psbt.addOutput({ value: 0, script: Buffer.from(coreLib.encode_vault_recovery_message(message).hex, 'hex') });
+    psbt.addOutput({ value: 9_500, script: keySet.satsOutputScript });
+
+    return { keySet, psbt: psbt.toBase64(), mutinyProto };
+  }
+
+  it.each(['ducat_signMessage', 'ducat_signPsbt', 'ducat_signBatch'] as const)(
+    'rejects %s when the selected network switches while confirmation is open',
+    async (method) => {
+      const { keySet, psbt } = makePsbt(100_000, 11);
+      const { request, getState } = setMutableSnapMock({ selectedNetwork: 'mutinynet' }, (state) => {
+        state.selectedNetwork = 'mainnet';
+      });
+      (invalidateWalletInventory as jest.Mock).mockClear();
+
+      const params = method === 'ducat_signMessage'
+        ? { network: 'mutinynet', address: keySet.record.sats.address, message: 'Sign in to Ducat' }
+        : method === 'ducat_signPsbt'
+          ? { network: 'mutinynet', psbt, signInputs: { [keySet.record.sats.address]: [0] } }
+          : { network: 'mutinynet', entries: [{ psbt, signInputs: { [keySet.record.sats.address]: [0] } }] };
+
+      await expect(handleRpcRequest(ORIGIN, { method, params })).rejects.toMatchObject({
+        code: 'NETWORK_MISMATCH',
+      });
+      expect(request).toHaveBeenCalledWith(expect.objectContaining({ method: 'snap_dialog' }));
+      expect(invalidateWalletInventory).not.toHaveBeenCalled();
+      expect(getState().recentActions).toEqual([]);
+    },
+  );
+
+  it.each(['ducat_signMessage', 'ducat_signPsbt', 'ducat_signBatch'] as const)(
+    'rejects %s when an imported key override replaces the active account while confirmation is open',
+    async (method) => {
+      const { keySet, psbt } = makePsbt(100_000, 12);
+      const override = keyOverride(12);
+      const { request, getState } = setMutableSnapMock({ selectedNetwork: 'mutinynet' }, (state) => {
+        state.keyOverrides = [override];
+      });
+      (invalidateWalletInventory as jest.Mock).mockClear();
+
+      const params = method === 'ducat_signMessage'
+        ? { network: 'mutinynet', address: keySet.record.sats.address, message: 'Sign in to Ducat' }
+        : method === 'ducat_signPsbt'
+          ? { network: 'mutinynet', psbt, signInputs: { [keySet.record.sats.address]: [0] } }
+          : { network: 'mutinynet', entries: [{ psbt, signInputs: { [keySet.record.sats.address]: [0] } }] };
+
+      await expect(handleRpcRequest(ORIGIN, { method, params })).rejects.toMatchObject({
+        code: 'WALLET_DATA_MISMATCH',
+      });
+      expect(request).toHaveBeenCalledWith(expect.objectContaining({ method: 'snap_dialog' }));
+      expect(invalidateWalletInventory).not.toHaveBeenCalled();
+      expect(getState().recentActions).toEqual([]);
+    },
+  );
+
+  it.each(['ducat_signMessage', 'ducat_signPsbt', 'ducat_signBatch'] as const)(
+    'rejects %s when an active key override is removed while confirmation is open',
+    async (method) => {
+      const override = keyOverride(13);
+      const { psbt, address } = makeImportedPsbt(100_000, 13, override);
+      const { request, getState } = setMutableSnapMock(
+        { selectedNetwork: 'mutinynet', keyOverrides: [override] },
+        (state) => {
+          state.keyOverrides = [];
+        },
+      );
+      (invalidateWalletInventory as jest.Mock).mockClear();
+
+      const params = method === 'ducat_signMessage'
+        ? { network: 'mutinynet', address, message: 'Sign in to Ducat' }
+        : method === 'ducat_signPsbt'
+          ? { network: 'mutinynet', psbt, signInputs: { [address]: [0] } }
+          : { network: 'mutinynet', entries: [{ psbt, signInputs: { [address]: [0] } }] };
+
+      await expect(handleRpcRequest(ORIGIN, { method, params })).rejects.toMatchObject({
+        code: 'WALLET_DATA_MISMATCH',
+      });
+      expect(request).toHaveBeenCalledWith(expect.objectContaining({ method: 'snap_dialog' }));
+      expect(invalidateWalletInventory).not.toHaveBeenCalled();
+      expect(getState().recentActions).toEqual([]);
+    },
+  );
+
+  it('rejects ducat_signPsbt when recovery protocol state changes while confirmation is open', async () => {
+    const { keySet, psbt, mutinyProto } = makeMutinynetRecoveryRepairPsbt();
+    let protoResponse = mutinyProto;
+    const { request, getState } = setMutableSnapMock({ selectedNetwork: 'mutinynet' }, () => {
+      const updated = { ...mutinyProto, domain_hash: 'ee'.repeat(20) };
+      protoResponse = { ...updated, contract_id: coreLib.get_proto_contract_id(updated) };
+    });
+    const originalFetch = globalThis.fetch;
+    const fetchMock = jest.fn(async () => new Response(JSON.stringify(protoResponse), { status: 200 }));
+    globalThis.fetch = fetchMock as typeof fetch;
+    (invalidateWalletInventory as jest.Mock).mockClear();
+
+    try {
+      await expect(
+        handleRpcRequest(ORIGIN, {
+          method: 'ducat_signPsbt',
+          params: {
+            network: 'mutinynet',
+            psbt,
+            signInputs: { [keySet.record.sats.address]: [0] },
+          },
+        }),
+      ).rejects.toMatchObject({ code: 'PSBT_RECOVERY_MISMATCH' });
+
+      expect(request).toHaveBeenCalledWith(expect.objectContaining({ method: 'snap_dialog' }));
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(invalidateWalletInventory).not.toHaveBeenCalled();
+      expect(getState().recentActions).toEqual([]);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('re-verifies recovery oracle freshness after confirmation and rejects when stale', async () => {
+    const { keySet, psbt, mutinyProto } = makeMutinynetRecoveryRepairPsbt();
+    const { request, getState } = setMutableSnapMock({ selectedNetwork: 'mutinynet' }, () => undefined);
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = jest.fn(async () => new Response(JSON.stringify(mutinyProto), { status: 200 })) as typeof fetch;
+    const realVerify = recovery.verifyRecoveryReview;
+    const verifySpy = jest.spyOn(recovery, 'verifyRecoveryReview')
+      .mockImplementationOnce(realVerify)
+      .mockRejectedValueOnce(
+        Object.assign(new Error('Repair oracle commitments are stale or future-dated.'), {
+          code: 'PSBT_RECOVERY_MISMATCH',
+        }),
+      );
+    (invalidateWalletInventory as jest.Mock).mockClear();
+
+    try {
+      await expect(
+        handleRpcRequest(ORIGIN, {
+          method: 'ducat_signPsbt',
+          params: {
+            network: 'mutinynet',
+            psbt,
+            signInputs: { [keySet.record.sats.address]: [0] },
+          },
+        }),
+      ).rejects.toMatchObject({ code: 'PSBT_RECOVERY_MISMATCH' });
+
+      const dialogIdx = request.mock.calls.findIndex(([arg]) => arg.method === 'snap_dialog');
+      expect(dialogIdx).toBeGreaterThanOrEqual(0);
+      expect(verifySpy).toHaveBeenCalledTimes(2);
+      expect(verifySpy.mock.invocationCallOrder[1]).toBeGreaterThan(request.mock.invocationCallOrder[dialogIdx]);
+      expect(invalidateWalletInventory).not.toHaveBeenCalled();
+      expect(getState().recentActions).toEqual([]);
+    } finally {
+      verifySpy.mockRestore();
       globalThis.fetch = originalFetch;
     }
   });
