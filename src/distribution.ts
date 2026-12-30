@@ -11,8 +11,11 @@ import type { DeploymentProfile } from './network-profiles';
 import type { PsbtSummary, WalletInventoryResponse } from './types';
 import { unitEdicts } from './vault-evidence';
 
+function rejectDistribution(): never {
+  throw ducatError('WALLET_DATA_MISMATCH', 'Cannot verify the UNIT reserve distribution. Check the contract, inputs, allocations and change.');
+}
 function check(condition: unknown): asserts condition {
-  if (!condition) throw ducatError('WALLET_DATA_MISMATCH', 'Cannot verify the UNIT reserve distribution. Check the contract, inputs, allocations and change.');
+  if (!condition) rejectDistribution();
 }
 function object(value: unknown): Record<string, unknown> {
   check(value && typeof value === 'object' && !Array.isArray(value));
@@ -76,8 +79,12 @@ export async function verifyDistribution(psbt: Psbt, summary: PsbtSummary, inven
   if (profile.id === 'regtest') {
     // This endpoint is provisioned only by the supervised regtest harness.
     // Never use an endpoint override, website parameter or the validator for this pin.
-    check(network === 'regtest' && artifactPolicy().policy === 'development');
-    pin = object(await read('http://localhost:18086', '/publication'));
+    if (process.env.DUCAT_SNAP_ARTIFACT_POLICY === 'development') {
+      check(network === 'regtest' && artifactPolicy().policy === 'development');
+      pin = object(await read('http://localhost:18086', '/publication'));
+    } else {
+      rejectDistribution();
+    }
   } else {
     check(network === 'main' || network === 'mutiny');
     pin = object((reviewed as Record<string, unknown>)[profile.id]);
@@ -99,7 +106,7 @@ export async function verifyDistribution(psbt: Psbt, summary: PsbtSummary, inven
       check(rotation);
     }
     authority = verified.binding;
-  } else {
+  } else if (process.env.DUCAT_SNAP_ARTIFACT_POLICY === 'development') {
     // Legacy evidence is confined to the disposable regression deployment.
     check(profile.id === 'regtest' && artifactPolicy().policy === 'development');
     get_reserve_pubkey(current.proto_terms);
@@ -132,6 +139,8 @@ export async function verifyDistribution(psbt: Psbt, summary: PsbtSummary, inven
       && get_anchor_id(current.anchor_height, current.anchor_index, current.anchor_txid) === current.anchor_id
       && unit.length === 1 && unit[0].group === SYMBOLS.STORE.VAULT
       && unit[0].value.length === 1 && unit[0].value[0] === source.assetId && assets.length === 1);
+  } else {
+    rejectDistribution();
   }
   const div = assets[0].div;
   check(Number.isInteger(div) && div >= 0 && div <= 8);

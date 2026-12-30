@@ -18,11 +18,17 @@ const profile = {
   expected_validator_chain_network: 'regtest', validator_base_url: 'http://validator.invalid', esplora_base_url: 'http://esplora.invalid',
 };
 
+const previousPolicy = process.env.DUCAT_SNAP_ARTIFACT_POLICY;
 beforeEach(() => {
+  process.env.DUCAT_SNAP_ARTIFACT_POLICY = 'development';
   const production = policy.artifactPolicy();
   jest.spyOn(policy, 'artifactPolicy').mockReturnValue({ ...production, policy: 'development' });
 });
-afterEach(() => jest.restoreAllMocks());
+afterEach(() => {
+  if (previousPolicy === undefined) delete process.env.DUCAT_SNAP_ARTIFACT_POLICY;
+  else process.env.DUCAT_SNAP_ARTIFACT_POLICY = previousPolicy;
+  jest.restoreAllMocks();
+});
 
 function prepare(index = 0, edit?: (psbt: string) => string) {
   const vector = vectors[index];
@@ -121,7 +127,7 @@ it.each(['spent', 'missing', 'assets', 'units', 'tip', 'unknown', 'wrong network
 });
 
 
-it.each(['missing', 'unlisted', 'stale', 'network', 'contract', 'digest', 'production'])(
+it.each(['missing', 'unlisted', 'stale', 'network', 'contract', 'digest', 'production', 'production-env'])(
   'denies the reserve owner on %s publication evidence', async kind => {
     const { paths, verify, vector } = prepare();
     const pin = paths['/publication'] as Record<string, unknown>;
@@ -131,6 +137,7 @@ it.each(['missing', 'unlisted', 'stale', 'network', 'contract', 'digest', 'produ
     if (kind === 'contract') pin.anchor_txid = 'f'.repeat(64);
     if (kind === 'digest') pin.body_sha256 = '0'.repeat(64);
     if (kind === 'production') jest.restoreAllMocks();
+    if (kind === 'production-env') process.env.DUCAT_SNAP_ARTIFACT_POLICY = 'production';
     if (kind === 'unlisted') {
       paths['/api/proto/latest'] = { ...vector.profile, proto_members: vector.profile.proto_members.filter(m => m.group !== 23) };
     }
